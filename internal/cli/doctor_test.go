@@ -12,8 +12,27 @@ import (
 	"testing"
 	"time"
 
+	"gpg-agent-forward/internal/relaylock"
 	"gpg-agent-forward/internal/winpeer"
 )
+
+// 要一个当下空闲的端口: doctor的端口段与socket文件段无关, 不关心它的用例也得给个
+// 合法端口 - `--port 0`现在自己就是一条失败的检查.
+func freePort(t *testing.T) int {
+	t.Helper()
+	port, err := freeLoopbackPort()
+	if err != nil {
+		t.Fatalf("reserve a free loopback port: %v", err)
+	}
+	return port
+}
+
+func doctorOutput(t *testing.T, socketFile string, port int) (string, error) {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	err := runDoctor([]string{"--socket-file", socketFile, "--port", fmt.Sprint(port)}, &stdout, &stderr)
+	return stdout.String(), err
+}
 
 func fakeAgentFile(t *testing.T, greeting string, drop bool) (path string, nonce []byte) {
 	t.Helper()
@@ -168,7 +187,7 @@ func TestDoctorFailsWhenTheLivePeerCheckReachesNoVerdict(t *testing.T) {
 	path, _ := fakeAgentFile(t, "OK\n", false)
 
 	var stdout, stderr bytes.Buffer
-	err := runDoctor([]string{"--socket-file", path, "--port", "0"}, &stdout, &stderr)
+	err := runDoctor([]string{"--socket-file", path, "--port", fmt.Sprint(freePort(t))}, &stdout, &stderr)
 	if err == nil {
 		t.Fatal("runDoctor() = nil, want a failure when the live peer check reaches no verdict")
 	}
@@ -210,7 +229,7 @@ func TestDoctorReportsPeerCheckNAOffWindows(t *testing.T) {
 	}
 
 	var stdout, stderr bytes.Buffer
-	err := runDoctor([]string{"--socket-file", path, "--port", "0"}, &stdout, &stderr)
+	err := runDoctor([]string{"--socket-file", path, "--port", fmt.Sprint(freePort(t))}, &stdout, &stderr)
 	if err == nil {
 		t.Fatal("runDoctor() = nil, want an error for a malformed socket file")
 	}
@@ -220,5 +239,104 @@ func TestDoctorReportsPeerCheckNAOffWindows(t *testing.T) {
 	}
 	if !strings.Contains(out, "n/a") || !strings.Contains(out, "peer check") {
 		t.Errorf("doctor output should report the peer check as n/a off Windows, got %q", out)
+	}
+}
+
+func TestDoctorRejectsPortsOutsideTheRange(t *testing.T) {
+	// serve/ensure/ssh都先过ValidatePort, 所以doctor对70000必须报失败, 不能读成端口空闲.
+	for _, port := range []string{"0", "-1", "65536", "70000"} {
+		t.Run(port, func(t *testing.T) {
+			path, _ := fakeAgentFile(t, "OK\n", false)
+
+			var stdout, stderr bytes.Buffer
+			err := runDoctor([]string{"--socket-file", path, "--port", port}, &stdout, &stderr)
+			if err == nil {
+				t.Fatalf("runDoctor(--port %s) = nil, want a failure for a port the other commands reject", port)
+			}
+			out := stdout.String()
+			if !strings.Contains(out, "FAIL") || !strings.Contains(out, "range") {
+				t.Errorf("doctor output = %q, want a FAIL naming the port range", out)
+			}
+			if strings.Contains(out, "is free for the relay") {
+				t.Errorf("doctor called an invalid port free for the relay: %q", out)
+			}
+			if strings.Contains(out, "all checks passed") {
+				t.Errorf("doctor reported success for --port %s: %q", port, out)
+			}
+		})
+	}
+}
+
+func TestDoctorNotesARelayForThisSocketFile(t *testing.T) {
+	// 端口上是本socket文件的中继时会被ensure/ssh复用, 不是失败.
+	path, _ := fakeAgentFile(t, "OK\n", false)
+	port := startFakeRelay(t, relaylock.Info{SocketFile: path})
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+
+	out, err := doctorOutput(t, path, port)
+	if err != nil {
+		t.Fatalf("runDoctor() error = %v, want success when a relay for this socket file is listening; output: %q",
+			err, out)
+	}
+	if !strings.Contains(out, "note") || !strings.Contains(out, "already listening on "+addr) {
+		t.Errorf("doctor output = %q, want a note that a relay for this socket file is listening on %s", out, addr)
+	}
+	if !strings.Contains(out, "all checks passed") {
+		t.Errorf("doctor did not report success: %q", out)
+	}
+}
+
+func TestDoctorFailsWhenThePortServesAnotherSocketFile(t *testing.T) {
+	// 端口上是一个为别的socket文件服务的中继: serve/ensure随后都会拒绝复用它, 只报note
+	// 会让用户以为检查通过.
+	path, _ := fakeAgentFile(t, "OK\n", false)
+	other := filepath.Join(t.TempDir(), "S.gpg-agent.extra")
+	port := startFakeRelay(t, relaylock.Info{SocketFile: other})
+
+	out, err := doctorOutput(t, path, port)
+	if err == nil {
+		t.Fatal("runDoctor() = nil, want a failure when the port serves a relay for another socket file")
+	}
+	if !strings.Contains(out, "FAIL") || !strings.Contains(out, other) {
+		t.Errorf("doctor output = %q, want a FAIL naming the socket file the relay serves", out)
+	}
+	if strings.Contains(out, "all checks passed") {
+		t.Errorf("doctor reported success while the port serves another socket file: %q", out)
+	}
+}
+
+func TestDoctorFailsWhenSomethingElseHoldsThePort(t *testing.T) {
+	// 端口有应答但没人持身份锁: 占着它的不是本工具的中继, 既不能复用也顶不掉.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	port := ln.Addr().(*net.TCPAddr).Port
+
+	path, _ := fakeAgentFile(t, "OK\n", false)
+
+	out, err := doctorOutput(t, path, port)
+	if err == nil {
+		t.Fatal("runDoctor() = nil, want a failure when the port is held by something that is not a relay")
+	}
+	if !strings.Contains(out, "FAIL") || !strings.Contains(out, "not a gpg-agent-forward relay") {
+		t.Errorf("doctor output = %q, want a FAIL saying the port is held by something that is not a relay", out)
+	}
+	if strings.Contains(out, "all checks passed") {
+		t.Errorf("doctor reported success while a foreign process holds the port: %q", out)
+	}
+}
+
+func TestDoctorReportsAFreePort(t *testing.T) {
+	path, _ := fakeAgentFile(t, "OK\n", false)
+	port := freePort(t)
+
+	out, err := doctorOutput(t, path, port)
+	if err != nil {
+		t.Fatalf("runDoctor() error = %v, want success for a free port; output: %q", err, out)
+	}
+	if !strings.Contains(out, "is free for the relay") {
+		t.Errorf("doctor output = %q, want a note that the port is free for the relay", out)
 	}
 }

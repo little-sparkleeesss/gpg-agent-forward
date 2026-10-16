@@ -120,8 +120,9 @@ gpg-agent-forward serve --socket-file "%LOCALAPPDATA%\gnupg\S.gpg-agent.extra" -
 gpg-agent-forward doctor
 ```
 
-报告 socket 文件能否解析、agent 握手能否完成、Windows 上的对端策略是否真的在生效、以及端口是不是
-空着。非 Windows 上没有对端策略可谈，这一项报 `n/a`。
+报告 socket 文件能否解析、agent 握手能否完成、Windows 上的对端策略是否真的在生效、以及端口上坐着
+的是谁（空闲、还是本 socket 文件的中继、还是别的东西）。非 Windows 上没有对端策略可谈，这一项报
+`n/a`。
 
 ### 选项
 

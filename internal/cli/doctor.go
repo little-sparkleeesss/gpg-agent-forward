@@ -106,11 +106,24 @@ func runDoctor(args []string, stdout, stderr io.Writer) error {
 		fmt.Fprintln(stdout, "  n/a   peer check (Windows only)")
 	}
 
-	if *port > 0 {
+	// 非法端口先拦下: 对70000拨号必然失败, 会被误读成端口空闲. 端口有应答也不够:
+	// 监听者可能是本socket文件的relay (可复用), 也可能不是, 身份锁才是证据.
+	if err := ValidatePort(*port); err != nil {
+		report("relay port", err, "")
+	} else {
 		addr := fmt.Sprintf("127.0.0.1:%d", *port)
-		if relayProbe := Probe(addr); relayProbe {
-			fmt.Fprintf(stdout, "  note  something is already listening on %s\n", addr)
-		} else {
+		reusable, relayErr := relayForSocketFile(addr, *socketFile)
+		switch {
+		case relayErr != nil:
+			// 锁在而元数据不可读, 或中继服务的是别的socket文件: 正是serve/ensure会得的报错.
+			report("relay port", relayErr, "")
+		case reusable:
+			fmt.Fprintf(stdout, "  note  a relay for this socket file is already listening on %s\n", addr)
+		case Probe(addr):
+			// 有应答但身份锁没人持: 占着端口的东西不是本工具的中继, 复用它就是猜.
+			report("relay port", fmt.Errorf(
+				"something that is not a gpg-agent-forward relay is already listening on %s", addr), "")
+		default:
 			fmt.Fprintf(stdout, "  note  %s is free for the relay\n", addr)
 		}
 	}
