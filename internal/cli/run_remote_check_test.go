@@ -40,9 +40,10 @@ func discoveryAnnouncedMarker(f *standInSSH) string {
 
 // 替身ssh对run的五种调用分别作答: 带`gpgconf`的discovery查询只在run通报到`stderr`
 // 之后才回`standInRemoteSocketPath`; 删除分两条: control socket回`socketReclaimedMarker`,
-// 被测路径回`removalMarker`; 带`socketAbsentMarker`的form命令回`formMarker`;
-// 带`command -v`的用户域分类命令回none (这些用例测的是退回sshd转发之后的调用方行为), 其余是session.
-func newStandInSSHForForm(t *testing.T, formMarker, removalMarker string) *standInSSH {
+// 被测路径回`removalMarker` (用户域的删除命令自带重验, 所以先答一行`connectAnswer`再答删除
+// 结果); 带`socketAbsentMarker`的form命令回`formMarker`; 带`command -v`的用户域分类命令回
+// `connectAnswer`; 其余是session.
+func newStandInSSHForFormWithConnect(t *testing.T, formMarker, removalMarker, connectAnswer string) *standInSSH {
 	t.Helper()
 	dir := t.TempDir()
 	f := &standInSSH{
@@ -78,6 +79,7 @@ case "$*" in
         ;;
       *)
         echo remove >> %s
+        case "$*" in *command\ -v*) echo %s ;; esac
         %s
         ;;
     esac
@@ -96,14 +98,20 @@ esac
 		shellQuoteSingle(f.log), shellQuoteSingle(discoveryAnnouncedMarker(f)), shellQuoteSingle(discoveryAnnouncedMarker(f)), standInRemoteSocketPath,
 		socketAbsentMarker, shellQuoteSingle(f.log), form,
 		casePatternFor(octalEscapes("/"+controlSocketPrefix)), shellQuoteSingle(f.log), socketReclaimedMarker,
-		shellQuoteSingle(f.log), removal,
-		shellQuoteSingle(f.log), socketConnectNoneMarker,
+		shellQuoteSingle(f.log), connectAnswer, removal,
+		shellQuoteSingle(f.log), connectAnswer,
 		shellQuoteSingle(f.log), shellQuoteSingle(f.started))
 	if err := os.WriteFile(filepath.Join(dir, "ssh"), []byte(script), 0o755); err != nil {
 		t.Fatalf("write the stand-in ssh: %v", err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	return f
+}
+
+// 默认让用户域分类命令答none: 用它的用例测的是退回sshd转发之后的调用方行为.
+func newStandInSSHForForm(t *testing.T, formMarker, removalMarker string) *standInSSH {
+	t.Helper()
+	return newStandInSSHForFormWithConnect(t, formMarker, removalMarker, socketConnectNoneMarker)
 }
 
 // 把run的探测接起来: form命令由`PATH`上的替身ssh作答, 分类结果换成测试选定的值.
@@ -214,20 +222,21 @@ func TestRunSSHRefusesALiveSocketWhateverTheFlagSays(t *testing.T) {
 }
 
 // 无人监听的残留socket默认即删, 无需开关; 删除被报告, session照开.
+// 判定来自远端用户域 (替身答refused), 删除命令自带重验 (替身先答refused再答删除结果).
 func TestRunSSHStartsAfterReclaimingALeftover(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the stand-in ssh is a shell script")
 	}
 	port, _, _ := startAdoptedRelay(t)
-	fake := newStandInSSHForForm(t, socketSocketMarker, socketReclaimedMarker)
-	withFormAndClassification(t, forwardDead, nil)
+	fake := newStandInSSHForFormWithConnect(t, socketSocketMarker, socketReclaimedMarker, socketConnectPrefix+socketConnectRefusedWord)
+	withFormAndClassification(t, forwardUnjudgeable, fmt.Errorf("the fallback must not be reached when the user domain decides"))
 
 	err, errOut := runSSHAgainstStandIn(t, port)
 
 	if err != nil {
 		t.Fatalf("Run(ssh) error = %v, want the session to run; diagnostics: %q", err, errOut)
 	}
-	// 两次删除是设计使然: 一次删被测路径, 一次删检查自己建的控制socket.
+	// 用户域判定走不到控制socket, 所以被删的只有被测路径这一条.
 	if want := []string{"probe", "connect", "remove", "session"}; !slices.Equal(checkInvocations(t, fake), want) {
 		t.Errorf("ssh invocations = %q, want %q", checkInvocations(t, fake), want)
 	}
@@ -244,8 +253,8 @@ func TestRunSSHAnnouncesTheDiscoveryConnectionBeforeItRuns(t *testing.T) {
 		t.Skip("the stand-in ssh is a shell script")
 	}
 	port, _, _ := startAdoptedRelay(t)
-	fake := newStandInSSHForForm(t, socketSocketMarker, socketReclaimedMarker)
-	withFormAndClassification(t, forwardDead, nil)
+	fake := newStandInSSHForFormWithConnect(t, socketSocketMarker, socketReclaimedMarker, socketConnectPrefix+socketConnectRefusedWord)
+	withFormAndClassification(t, forwardUnjudgeable, fmt.Errorf("the fallback must not be reached when the user domain decides"))
 
 	var diagnostics bytes.Buffer
 	announced := false
@@ -293,8 +302,8 @@ func TestRunSSHStopsWhenTheLeftoverCannotBeRemoved(t *testing.T) {
 		t.Skip("the stand-in ssh is a shell script")
 	}
 	port, _, _ := startAdoptedRelay(t)
-	fake := newStandInSSHForForm(t, socketSocketMarker, socketStuckMarker)
-	withFormAndClassification(t, forwardDead, nil)
+	fake := newStandInSSHForFormWithConnect(t, socketSocketMarker, socketStuckMarker, socketConnectPrefix+socketConnectRefusedWord)
+	withFormAndClassification(t, forwardUnjudgeable, fmt.Errorf("the fallback must not be reached when the user domain decides"))
 
 	err, _ := runSSHAgainstStandIn(t, port)
 
@@ -304,6 +313,29 @@ func TestRunSSHStopsWhenTheLeftoverCannotBeRemoved(t *testing.T) {
 	// 答案来自那次删除尝试; session不会跟着打开.
 	if want := []string{"probe", "connect", "remove"}; !slices.Equal(checkInvocations(t, fake), want) {
 		t.Errorf("ssh invocations = %q, want %q: the session must not open", checkInvocations(t, fake), want)
+	}
+}
+
+// sshd那条退路判"连接结束"时已经不删: 域策略拒绝的connect与被拒无从区分
+// (详见`checkRemoteSocketByForward`), 只能拒绝并给出开关; 替身默认答none, 走的正是那条退路.
+func TestRunSSHRefusesWhenTheFallbackCannotTellALeftoverFromARefusal(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in ssh is a shell script")
+	}
+	port, _, _ := startAdoptedRelay(t)
+	fake := newStandInSSHForForm(t, socketSocketMarker, socketReclaimedMarker)
+	withFormAndClassification(t, forwardDead, nil)
+
+	err, _ := runSSHAgainstStandIn(t, port)
+
+	if err == nil {
+		t.Fatal("Run(ssh) error = nil, want a refusal when the fallback saw the connection end")
+	}
+	if !strings.Contains(err.Error(), "--skip-remote-check") {
+		t.Errorf("error %v should name --skip-remote-check as the way to start anyway", err)
+	}
+	if want := []string{"probe", "connect"}; !slices.Equal(checkInvocations(t, fake), want) {
+		t.Errorf("ssh invocations = %q, want %q: the path must not be removed", checkInvocations(t, fake), want)
 	}
 }
 
@@ -380,8 +412,8 @@ func TestRunSSHStopsAtAPathItCannotWrite(t *testing.T) {
 	if err == nil {
 		t.Fatal("Run(ssh) error = nil, want a refusal for a path this user cannot write")
 	}
-	if !strings.Contains(err.Error(), "cannot be written") {
-		t.Errorf("error %v should say the path cannot be written", err)
+	if !strings.Contains(err.Error(), "not writable") {
+		t.Errorf("error %v should say the path is not writable", err)
 	}
 	if !strings.Contains(err.Error(), "--remote-socket") {
 		t.Errorf("error %v should name --remote-socket, the way that actually works here", err)
@@ -399,8 +431,8 @@ func TestRunSSHStopsAtAPathItCannotWrite(t *testing.T) {
 	if err2 == nil {
 		t.Fatal("Run(ssh) error = nil, want the refusal to stand with --skip-remote-check given")
 	}
-	if !strings.Contains(err2.Error(), "cannot be written") {
-		t.Errorf("error %v should still say the path cannot be written", err2)
+	if !strings.Contains(err2.Error(), "not writable") {
+		t.Errorf("error %v should still say the path is not writable", err2)
 	}
 	if want := []string{"probe"}; !slices.Equal(checkInvocations(t, fake2), want) {
 		t.Errorf("ssh invocations = %q, want %q: the session must not open", checkInvocations(t, fake2), want)

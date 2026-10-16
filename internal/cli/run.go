@@ -68,8 +68,10 @@ Common options:
                        disabled, and its lifetime is tied to the session
   --remote-socket PATH ssh only: socket path to create on the remote host
                        (default: whatever gpgconf --list-dirs agent-socket reports)
-  --skip-remote-check  ssh only: start the session even when the remote host
-                       could not be asked about that path
+  --skip-remote-check  ssh only: start the session even when the check could
+                       not reach a verdict: the host could not be asked about
+                       that path, or the fallback cannot tell a leftover from
+                       a refusal
 
 The relay exposes the agent's *extra* socket, which GnuPG documents for
 exactly this remote-forwarding case. It permits signing and decryption, and
@@ -84,17 +86,21 @@ session starts, so a finished session does not have to be cleaned up by hand.
 What it asks before removing anything is the remote host itself, not its socket
 tables, and it asks in the host's own user context first: a short script runs
 there with python3, python or perl, whichever the host has, and connects to the
-path. A connection that is refused is a leftover, and it is removed; a path that
-is already gone is free; a connection the host accepts, whether it then stays
-silent, greets, or closes, is a listener, and the session stops: the path
-belongs to that host's own agent, and forwarding onto it would make gpg follow
-the wrong agent. Asking as the user is deliberate - that is how gpg on that host
-reaches the path, so its answer is the one that matters, and it keeps working
-where the host's sshd may not connect to a socket it bound itself (Fedora's
-SELinux policy forbids sshd_session_t from connecting to sshd_session_t
-sockets). Only a host with no interpreter falls back to having its sshd connect
-to the path, with a control connection of the check's own to tell a refusal
-apart from a socket nothing is listening on.
+path. A connection that is refused is a leftover, and it is removed - the
+removal itself re-checks that, in the same remote command, before it acts; a
+path that is already gone is free; a connection the host accepts, whether it
+then stays silent, greets, or closes, is a listener, and the session stops: the
+path belongs to that host's own agent, and forwarding onto it would make gpg
+follow the wrong agent. Asking as the user is deliberate - that is how gpg on
+that host reaches the path, so its answer is the one that matters, and it keeps
+working where the host's sshd may not connect to a socket it bound itself
+(Fedora's SELinux policy forbids sshd_session_t from connecting to
+sshd_session_t sockets). Only a host with no interpreter falls back to having
+its sshd connect to the path, with a control connection of the check's own to
+prove that such connections can be made at all. That fallback never removes
+anything: for the sshd's own domain a refused connect and a connect it is not
+allowed to make read the same, so a path it finds closed stops the session
+unless --skip-remote-check says otherwise.
 
 The path is never removed when it cannot be written, when it is not a socket, or
 when the host cannot be asked or cannot answer - those all stop the session, and
@@ -213,8 +219,8 @@ func runSSH(args []string, stdout, stderr io.Writer) error {
 	}
 
 	// 拒绝覆盖远端主机自己的agent socket: 否则首次连接会顺带启动那个agent, gpg会静默用远端密钥签名.
-	// 无人监听的socket是残留, 挡着bind又没服务, 这里删掉会话才能起.
-	// 判据是远端主机本身: 回连无应答且有对照连接证明这类连接被允许才算残留 (详见classifyRemoteSocket).
+	// 无人监听的socket是残留, 挡着bind又没服务, 删掉会话才能起; 删除只由远端用户域的"连接被拒"
+	// 授权, 且删除命令同一趟里重验 (详见`remoteSocketReclaim`). 判据是远端主机本身, 不在本端猜.
 	// 问不到或答不了就拒绝, 不检查正像sshd那样覆盖活动agent socket; `--skip-remote-check`明知风险放行.
 	fmt.Fprintf(stderr, "gpg-agent-forward: checking what is at %s on the remote host (ssh may prompt; the check gives up after %s)\n", *remoteSocket, sshQueryTimeout)
 	remoteState, err := CheckRemoteSocketFree(sshArgs, *remoteSocket, runSSHCommand)

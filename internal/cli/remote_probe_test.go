@@ -29,16 +29,26 @@ func requireShell(t *testing.T) {
 	}
 }
 
-// 替换而非追加`PATH`: 重复的`PATH`会让子进程继续用继承来的那份.
-func envWithPath(path string) []string {
-	env := make([]string, 0, len(os.Environ())+1)
+// 去掉继承的环境变量; 重复的键会让子进程继续用继承来的那份.
+func envWithout(keys ...string) []string {
+	out := make([]string, 0, len(os.Environ()))
 	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "PATH=") {
-			continue
+		drop := false
+		for _, k := range keys {
+			if strings.HasPrefix(kv, k+"=") {
+				drop = true
+				break
+			}
 		}
-		env = append(env, kv)
+		if !drop {
+			out = append(out, kv)
+		}
 	}
-	return append(env, "PATH="+path)
+	return out
+}
+
+func envWithPath(path string) []string {
+	return append(envWithout("PATH"), "PATH="+path)
 }
 
 // 像远端登录shell那样把命令串交给`sh`跑, 并由`PATH`决定远端能找到什么.
@@ -134,15 +144,19 @@ func shortTempDir(t *testing.T) string {
 	return dir
 }
 
-// 分类命令与形态命令受同一套约束: 单行, 且路径的字节不上命令行; 单行由这两条钉住.
+// 分类与删除命令与形态命令受同一套约束: 单行, 且路径的字节不上命令行; 单行由这两条钉住.
 func TestRemoteSocketConnectCommandIsOneLineUnderSh(t *testing.T) {
 	// 与形态命令同理: 远端登录shell可能是csh/tcsh, 跨行的引号串它直接拒绝, 之后就什么都不跑.
-	cmd := remoteSocketConnect("/run/user/1000/gnupg/S.gpg-agent")
-	if strings.ContainsAny(cmd, "\n\r") {
-		t.Errorf("command %q spans lines, which the remote login shell refuses to parse", cmd)
-	}
-	if !strings.HasPrefix(cmd, "sh -c ") {
-		t.Errorf("command %q does not run its body under sh", cmd)
+	for _, cmd := range []string{
+		remoteSocketConnect("/run/user/1000/gnupg/S.gpg-agent"),
+		remoteSocketReclaim("/run/user/1000/gnupg/S.gpg-agent"),
+	} {
+		if strings.ContainsAny(cmd, "\n\r") {
+			t.Errorf("command %q spans lines, which the remote login shell refuses to parse", cmd)
+		}
+		if !strings.HasPrefix(cmd, "sh -c ") {
+			t.Errorf("command %q does not run its body under sh", cmd)
+		}
 	}
 }
 
@@ -220,12 +234,13 @@ func TestRemoteSocketConnectReportsNoneWhenNoInterpreterIsThere(t *testing.T) {
 }
 
 func TestRemoteSocketConnectKeepsItsVerdictToTheWordsItKnows(t *testing.T) {
-	// 解释器打了别的东西 (坏了, 或者主机换了一个同名程序): 不是判定, 调用方照旧fail-closed.
+	// 解释器打了别的东西 (坏了, 或者主机换了一个同名程序): 收到了回答, 但读不懂. 按判不了收下,
+	// 不降级成"没有解释器"——那会让调用方改走另一条分类 (详见`parseSocketConnectVerdict`).
 	dir := fakeInterpreterDir(t)
 	fakeInterpreter(t, dir, "python3", "banana", "")
 	out := connectCommandOutput(t, "/run/user/1000/gnupg/S.gpg-agent", dir)
-	if verdict, _ := parseSocketConnectVerdict(out); verdict != connectNoVerdict {
-		t.Errorf("verdict = %v from output %q, want connectNoVerdict for a word this tool does not know", verdict, out)
+	if verdict, _ := parseSocketConnectVerdict(out); verdict != connectOther {
+		t.Errorf("verdict = %v from output %q, want connectOther for a word this tool cannot read", verdict, out)
 	}
 }
 
@@ -286,16 +301,18 @@ func TestRemoteSocketConnectCommandRunsUnderTcsh(t *testing.T) {
 	}
 	for name, path := range paths {
 		t.Run(name, func(t *testing.T) {
-			out, err := exec.Command(tcsh, "-f", "-c", remoteSocketConnect(path)).Output()
-			if err != nil {
-				t.Fatalf("tcsh could not run the command: %v (output %q)", err, out)
-			}
-			want := connectAbsent
-			if path == dead {
-				want = connectRefused
-			}
-			if got, _ := parseSocketConnectVerdict(string(out)); got != want {
-				t.Errorf("verdict = %v from output %q, want %v", got, out, want)
+			for _, command := range []string{remoteSocketConnect(path), remoteSocketReclaim(path)} {
+				out, err := exec.Command(tcsh, "-f", "-c", command).Output()
+				if err != nil {
+					t.Fatalf("tcsh could not run the command: %v (output %q)", err, out)
+				}
+				want := connectAbsent
+				if path == dead {
+					want = connectRefused
+				}
+				if got, _ := parseSocketConnectVerdict(string(out)); got != want {
+					t.Errorf("verdict = %v from output %q, want %v", got, out, want)
+				}
 			}
 		})
 	}
@@ -346,6 +363,52 @@ func TestRemoteSocketConnectReportsWhatIsAtThePath(t *testing.T) {
 			}
 			if tc.want == connectOther && errno == 0 {
 				t.Errorf("the other-word should carry that host's errno, got 0")
+			}
+		})
+	}
+}
+
+// 删除重验的端到端: 解释器真连, 只有"连接被拒"的路径会被删.
+// "连上后结束"不授权删除——能连上就证明有东西接受过连接 (详见`closedSocketError`).
+func TestRemoteSocketReclaimRemovesOnlyARejectedPath(t *testing.T) {
+	requireShell(t)
+	if _, err := anySocketInterpreter(); err != nil {
+		t.Skipf("no python3, python or perl to run the classifier with: %v", err)
+	}
+	run := localProbeRunner(os.Getenv("PATH"))
+	tests := []struct {
+		name        string
+		makeSocket  func(t *testing.T, path string) net.Listener
+		wantVerdict socketConnectVerdict
+		wantRemoved bool
+	}{
+		{
+			name:        "dead",
+			makeSocket:  func(t *testing.T, path string) net.Listener { deadSocketAt(t, path); return nil },
+			wantVerdict: connectRefused,
+			wantRemoved: true,
+		},
+		{name: "live", makeSocket: liveSocketAt, wantVerdict: connectHeld},
+		{name: "closing", makeSocket: closingSocketAt, wantVerdict: connectClosed},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(shortTempDir(t), tt.name+".sock")
+			if l := tt.makeSocket(t, path); l != nil {
+				defer l.Close()
+			}
+			out, err := run([]string{"host"}, remoteSocketReclaim(path))
+			if err != nil {
+				t.Fatalf("running the reclaim command for %s failed: %v (output %q)", path, err, out)
+			}
+			if verdict, _ := parseSocketConnectVerdict(out); verdict != tt.wantVerdict {
+				t.Errorf("verdict = %v from output %q, want %v", verdict, out, tt.wantVerdict)
+			}
+			if removed := hasMarkerLine(out, socketReclaimedMarker); removed != tt.wantRemoved {
+				t.Errorf("removal reported = %v from output %q, want %v", removed, out, tt.wantRemoved)
+			}
+			if removed := !socketFileExists(t, path); removed != tt.wantRemoved {
+				t.Errorf("socket removed = %v, want %v", removed, tt.wantRemoved)
 			}
 		})
 	}
@@ -501,6 +564,7 @@ func TestRemoteSocketFormNeverPutsThePathOnTheCommandLine(t *testing.T) {
 	for _, command := range []string{
 		remoteSocketForm(paths[0]),
 		remoteSocketRemove(paths[0]),
+		remoteSocketReclaim(paths[0]),
 	} {
 		for _, path := range paths {
 			if strings.Contains(strings.ReplaceAll(command, paths[0], ""), path) {
@@ -1376,7 +1440,7 @@ func TestForwardStandInServesTheForwardsItIsGiven(t *testing.T) {
 	}
 }
 
-// 拨port并按分类的读法报出这次连接的结果.
+// 拨port并按分类的读法报出这次连接的结果; 与分类共用`readLocalKind`, 两边不会漂.
 func readKind(t *testing.T, port int) localConnKind {
 	t.Helper()
 	c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 2*time.Second)
@@ -1385,18 +1449,7 @@ func readKind(t *testing.T, port int) localConnKind {
 	}
 	defer c.Close()
 	_ = c.SetReadDeadline(time.Now().Add(400 * time.Millisecond))
-	buf := make([]byte, 1)
-	n, err := c.Read(buf)
-	if n > 0 {
-		return localHeld
-	}
-	if err == nil {
-		return localClosed
-	}
-	if ne, ok := err.(net.Error); ok && ne.Timeout() {
-		return localHeld
-	}
-	return localClosed
+	return readLocalKind(c, nil)
 }
 
 // 等到loopback端口上有人监听为止.
@@ -1437,7 +1490,7 @@ func TestClassifyLocalPortTellsHeldFromEnded(t *testing.T) {
 			}
 		}()
 		port := l.Addr().(*net.TCPAddr).Port
-		if got := classifyLocalPort(port, nil); got != localHeld {
+		if got := classifyLocalPort(port, nil, nil); got != localHeld {
 			t.Errorf("classifyLocalPort() = %v, want localHeld", got)
 		}
 	})
@@ -1458,8 +1511,61 @@ func TestClassifyLocalPortTellsHeldFromEnded(t *testing.T) {
 			}
 		}()
 		port := l.Addr().(*net.TCPAddr).Port
-		if got := classifyLocalPort(port, nil); got != localClosed {
+		if got := classifyLocalPort(port, nil, nil); got != localClosed {
 			t.Errorf("classifyLocalPort() = %v, want localClosed", got)
+		}
+	})
+
+	t.Run("ended while ssh was already gone", func(t *testing.T) {
+		// ssh退出也能让连接结束; 那个结局来自本地这一侧, 不能读成远端路径的答案 (详见`readLocalKind`).
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer l.Close()
+		accepted := make(chan net.Conn, 1)
+		go func() {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- c
+		}()
+		port := l.Addr().(*net.TCPAddr).Port
+		exited := make(chan struct{})
+		go func() {
+			c := <-accepted
+			// 先记下ssh已经退出, 再关连接: 读到的结束带着这个前提.
+			close(exited)
+			c.Close()
+		}()
+		if got := classifyLocalPort(port, exited, nil); got != localUnclassifiable {
+			t.Errorf("classifyLocalPort() = %v, want localUnclassifiable when ssh was already gone", got)
+		}
+	})
+
+	t.Run("a connection reset is not an answer", func(t *testing.T) {
+		// 被重置的连接同样分不出结局来自哪一侧: 判不了, 不能授权删除.
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer l.Close()
+		go func() {
+			for {
+				c, err := l.Accept()
+				if err != nil {
+					return
+				}
+				if tc, ok := c.(*net.TCPConn); ok {
+					_ = tc.SetLinger(0)
+				}
+				c.Close()
+			}
+		}()
+		port := l.Addr().(*net.TCPAddr).Port
+		if got := classifyLocalPort(port, nil, nil); got != localUnclassifiable {
+			t.Errorf("classifyLocalPort() = %v, want localUnclassifiable for a reset connection", got)
 		}
 	})
 
@@ -1475,8 +1581,28 @@ func TestClassifyLocalPortTellsHeldFromEnded(t *testing.T) {
 			time.Sleep(100 * time.Millisecond)
 			close(exited)
 		}()
-		if got := classifyLocalPort(port, exited); got != localUnclassifiable {
+		if got := classifyLocalPort(port, exited, nil); got != localUnclassifiable {
 			t.Errorf("classifyLocalPort() = %v, want localUnclassifiable", got)
+		}
+	})
+
+	t.Run("the control leg returns on the accept signal", func(t *testing.T) {
+		// 控制链走通的通报是比读更硬的一手证据: 拿到它就该立刻返回, 而不是等满读超时.
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer l.Close()
+		accepted := make(chan struct{}, 1)
+		acceptAndHold(l, accepted)
+		port := l.Addr().(*net.TCPAddr).Port
+
+		start := time.Now()
+		if got := classifyLocalPort(port, nil, accepted); got != localHeld {
+			t.Errorf("classifyLocalPort() = %v, want localHeld from the accept signal", got)
+		}
+		if elapsed := time.Since(start); elapsed >= socketProbeReadTimeout {
+			t.Errorf("classifyLocalPort() took %v, want the accept signal to end the wait before the %v read timeout", elapsed, socketProbeReadTimeout)
 		}
 	})
 }

@@ -576,7 +576,8 @@ func TestParseRemoteSocketOutput(t *testing.T) {
 }
 
 func TestParseSocketConnectVerdict(t *testing.T) {
-	// 结果词是解释器打的, 认不出来的东西都不是判定: 判成"没人监听"就会删掉在用的socket.
+	// 结果词是解释器打的, 认不出来的东西都不是判定, 但也绝不是"没问成": 判成"没人监听"会删掉
+	// 在用的socket, 判成"没问成"会让调用方改走另一条分类; 两者都错, 认不出即判不了.
 	tests := []struct {
 		name      string
 		out       string
@@ -590,9 +591,10 @@ func TestParseSocketConnectVerdict(t *testing.T) {
 		{"closed", socketConnectPrefix + socketConnectClosedWord + "\n", connectClosed, 0},
 		{"other carries the errno", socketConnectPrefix + socketConnectOtherWord + "-13\n", connectOther, 13},
 		{"none is not a verdict", socketConnectNoneMarker + "\n", connectNoVerdict, 0},
-		{"banners and unknown words", "Welcome to the host\n" + socketConnectPrefix + "banana\n", connectNoVerdict, 0},
-		{"an other-word without a number", socketConnectPrefix + socketConnectOtherWord + "-\n", connectNoVerdict, 0},
-		{"the marker with trailing text", socketConnectPrefix + socketConnectRefusedWord + "x\n", connectNoVerdict, 0},
+		{"a word the parser does not know is an unreadable answer, not a missing one", "Welcome to the host\n" + socketConnectPrefix + "banana\n", connectOther, 0},
+		{"an other-word without a number is still an answer", socketConnectPrefix + socketConnectOtherWord + "-\n", connectOther, 0},
+		{"an other-word whose errno came out as None (a python timeout) reads the same", socketConnectPrefix + socketConnectOtherWord + "-None\n", connectOther, 0},
+		{"the marker with trailing text is not any of the known words", socketConnectPrefix + socketConnectRefusedWord + "x\n", connectOther, 0},
 		{"nothing at all", "", connectNoVerdict, 0},
 	}
 	for _, tt := range tests {

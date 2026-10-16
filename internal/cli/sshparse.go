@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os/exec"
 	"path"
@@ -248,12 +249,36 @@ func octalEscapes(s string) string {
 	return b.String()
 }
 
+// remoteShCommand: 把脚本行拼成一条远端命令. sh -c只保证脚本体的解释器:
+// 外层命令sshd已交给登录shell, 可能是csh, 详见`octalEscapes`.
+func remoteShCommand(lines ...string) string {
+	return "sh -c " + shellQuoteSingle(strings.Join(lines, " "))
+}
+
+// remoteOctalGuard: 证明外层登录shell能读八进制转义; 不能时执行fail.
+func remoteOctalGuard(fail string) string {
+	return `[ "$(printf '\134')" = '\' ] || { ` + fail + `; };`
+}
+
+// remoteDecodePath: 在远端把八进制转义还原成值; 路径的字节不上命令行.
+func remoteDecodePath(p string) string {
+	return "$(printf " + shellQuoteSingle(octalEscapes(p)) + ")"
+}
+
+// remotePathPrelude: 解码path到$p, 供只用shell内建的远端命令共用.
+func remotePathPrelude(path string) []string {
+	return []string{
+		remoteOctalGuard(`echo ` + socketUnknownMarker + `; exit 0`),
+		"p=" + remoteDecodePath(path) + ";",
+		`[ -n "$p" ] || { echo ` + socketUnknownMarker + `; exit 0; };`,
+	}
+}
+
 // 远端socket预检问一件事: sshd将要绑定的路径上有没有东西在监听; 判成"没有"判错会删掉在用的socket.
-// 证据是主机自己对路径发起的连接, 不是读socket表: 表只描述一个网络命名空间, 别的命名空间里的
-// 监听者 (如共享目录的容器agent) 两边都不出现, 会被当成残留删掉.
-// 三步只有第三步可能删除: 1) 问路径上是什么 (只用shell内建), 不可写就拒绝: 写权限是连接socket
-// 说得出话的前提, 没有它"被拒的连接"与"没人监听"就是同一个答案; 2) 阳性对照: 让主机连自建socket,
-// 不然stream-local转发的拒绝与没人监听无异; 3) 连接保持=监听者, 立刻结束才尝试删除; 判不了即拒绝.
+// 证据是主机自己对路径发起的连接, 不是读socket表: 表只描述一个网络命名空间, 别的命名空间的
+// 监听者读不到, 会被当成残留删掉.
+// 删除只有一个入口: 用户域的连接被拒, 且删除命令同一趟里重验 (详见`remoteSocketReclaim`);
+// 连上之后的任何结局、sshd转发那条退路、判不了, 都不删.
 const (
 	// socketAbsentMarker: 路径上什么都没有; 标记都按整行匹配, 登录横幅里的普通词不算判定.
 	socketAbsentMarker = "gpg-agent-forward-socket-absent"
@@ -279,7 +304,7 @@ const (
 	socketConnectPrefix = "gpg-agent-forward-connect-"
 	// socketConnectNoneWord: 没找到解释器.
 	socketConnectNoneWord = "none"
-	// socketConnectRefusedWord: 连接被拒 (ECONNREFUSED), 没人监听.
+	// socketConnectRefusedWord: 连接被拒 (ECONNREFUSED), 没人监听; 唯一授权删除的判定.
 	socketConnectRefusedWord = "refused"
 	// socketConnectAbsentWord: 路径已经不在了 (ENOENT), 形态检查与这里之间的窗口.
 	socketConnectAbsentWord = "absent"
@@ -287,69 +312,84 @@ const (
 	socketConnectHeldWord = "held"
 	// socketConnectSpokeWord: 连上且答了话, 对面有东西可对话.
 	socketConnectSpokeWord = "spoke"
-	// socketConnectClosedWord: 连上后没答话就结束, 同sshd那条路的判决.
+	// socketConnectClosedWord: 连上后没答话就结束; 能连上就证明有东西接受过连接, 与"有监听者"同等对待.
 	socketConnectClosedWord = "closed"
 	// socketConnectOtherWord: 以别的错误结束, 后接errno; 判不了.
 	socketConnectOtherWord = "other"
 )
 
 // remoteSocketForm: 一条远端命令, 只用shell自己的测试报告path上是什么.
-// 用内建测试而不依赖程序: 没有stat, ls, grep的主机答得一样好, 而这个答案决定删不删.
-// 答案的含义: 不存在是健康情况 (指向不存在目标的符号链接同理, 会话的bind会替掉链接); 不可写,
-// 非socket都拒绝且不动; 可写的socket才交给连接去分类.
-// 路径在脚本里解码, 不上命令行: 远端登录shell先解析, csh/tcsh连单引号内也做历史展开,
-// 详见 octalEscapes; 也让ssh对-L/-R的百分号展开无事可做 (详见 `percentEscape`); 解码先证明再信任.
+// 不存在是健康情况 (指向不存在目标的符号链接同理); 不可写与非socket都拒绝且不动;
+// 可写的socket才交给连接去分类. 路径在脚本里解码, 不上命令行 (详见`octalEscapes`).
 func remoteSocketForm(path string) string {
-	script := strings.Join([]string{
-		`[ "$(printf '\134')" = '\' ] || { echo ` + socketUnknownMarker + `; exit 0; };`,
-		"p=$(printf " + shellQuoteSingle(octalEscapes(path)) + ");",
-		`[ -n "$p" ] || { echo ` + socketUnknownMarker + `; exit 0; };`,
-		`if [ ! -e "$p" ]; then echo ` + socketAbsentMarker + `;`,
-		`elif [ ! -w "$p" ]; then echo ` + socketUnwritableMarker + `;`,
-		`elif [ ! -S "$p" ]; then echo ` + socketNotASocketMarker + `;`,
-		`else echo ` + socketSocketMarker + `; fi`,
-	}, " ")
-	// sh -c只保证脚本体的解释器: 外层命令sshd已交给登录shell, 可能是csh.
-	return "sh -c " + shellQuoteSingle(script)
+	lines := remotePathPrelude(path)
+	lines = append(lines,
+		`if [ ! -e "$p" ]; then echo `+socketAbsentMarker+`;`,
+		`elif [ ! -w "$p" ]; then echo `+socketUnwritableMarker+`;`,
+		`elif [ ! -S "$p" ]; then echo `+socketNotASocketMarker+`;`,
+		`else echo `+socketSocketMarker+`; fi`,
+	)
+	return remoteShCommand(lines...)
 }
 
-// remoteSocketRemove: 一条远端命令删掉path并报告结果.
-// 判定就是rm自己的状态: rm -f成功即文件已不在, 失败即删不掉, 不必再看一次路径.
+// remoteSocketRemove: 一条远端命令删掉path并报告结果; rm自己的状态就是判定.
 func remoteSocketRemove(path string) string {
-	script := strings.Join([]string{
-		`[ "$(printf '\134')" = '\' ] || { echo ` + socketUnknownMarker + `; exit 0; };`,
-		"p=$(printf " + shellQuoteSingle(octalEscapes(path)) + ");",
-		`[ -n "$p" ] || { echo ` + socketUnknownMarker + `; exit 0; };`,
-		`if rm -f -- "$p" 2>/dev/null; then echo ` + socketReclaimedMarker + `; else echo ` + socketStuckMarker + `; fi`,
-	}, " ")
-	return "sh -c " + shellQuoteSingle(script)
+	lines := remotePathPrelude(path)
+	lines = append(lines,
+		`if rm -f -- "$p" 2>/dev/null; then echo `+socketReclaimedMarker+`; else echo `+socketStuckMarker+`; fi`,
+	)
+	return remoteShCommand(lines...)
 }
 
-// remoteSocketConnect: 一条远端命令, 让远端用户域里的解释器去连path, 按结果打印标记行.
-// 连接者是用户域而不是sshd: 远端gpg本来就是用户域连过去的, 而sshd域在SELinux这类加固下
-// 连不了它自己绑的socket (详见classifyRemoteSocket), 那正是这条连接要避免的失败.
-// 解释器只打印结果词, 前缀在shell脚本里统一加; 一个都找不到时打none, 调用方退回sshd转发.
+// remoteSocketReclaim: 一条远端命令, 在同一趟里重新确认path上没有监听者, 是才删.
+// 判定与删除分成两条命令, 两次之间的窗口就是删掉一个刚被绑上的活socket的机会;
+// 重验与rm在同一个shell进程里前后脚执行, 窗口缩到最小. 只有"连接被拒"会走到rm.
+func remoteSocketReclaim(path string) string {
+	lines := remotePathPrelude(path)
+	lines = append(lines, socketConnectProbeLines(socketProbeSeconds())...)
+	lines = append(lines,
+		`[ -n "$m" ] || m=`+socketConnectNoneWord+`;`,
+		`printf '`+socketConnectPrefix+`%s\n' "$m";`,
+		`[ "$m" = `+socketConnectRefusedWord+` ] || exit 0;`,
+		`if rm -f -- "$p" 2>/dev/null; then echo `+socketReclaimedMarker+`; else echo `+socketStuckMarker+`; fi`,
+	)
+	return remoteShCommand(lines...)
+}
+
+// remoteSocketConnect: 让远端用户域里的解释器去连path, 按结果打印标记行.
+// 连接者是用户域而不是sshd: 远端gpg本来就是用户域连过去的, 而sshd域在SELinux
+// 这类加固下连不了它自己绑的socket. 一个解释器都找不到时打none, 调用方退回sshd转发.
 func remoteSocketConnect(path string) string {
-	seconds := strconv.FormatFloat(socketProbeReadTimeout.Seconds(), 'f', 2, 64)
-	script := strings.Join([]string{
-		`[ "$(printf '\134')" = '\' ] || { echo ` + socketUnknownMarker + `; exit 0; };`,
-		"p=$(printf " + shellQuoteSingle(octalEscapes(path)) + ");",
-		`[ -n "$p" ] || { echo ` + socketUnknownMarker + `; exit 0; };`,
+	lines := remotePathPrelude(path)
+	lines = append(lines, socketConnectProbeLines(socketProbeSeconds())...)
+	lines = append(lines,
+		`[ -n "$m" ] || { echo `+socketConnectNoneMarker+`; exit 0; };`,
+		`printf '`+socketConnectPrefix+`%s\n' "$m";`,
+	)
+	return remoteShCommand(lines...)
+}
+
+// socketConnectProbeLines: 让主机上第一个可用的解释器连$p, 结果词留在$m; 一个都没有时$m为空.
+// 结果词只由解释器打印, 前缀由调用方统一加.
+func socketConnectProbeLines(seconds string) []string {
+	return []string{
 		`for i in python3 python perl; do`,
 		`c=$(command -v "$i" 2>/dev/null) || continue;`,
 		`case "$i" in perl) m=$("$c" -e ` + shellQuoteSingle(perlSocketConnect) + ` "$p" ` + seconds + ` 2>/dev/null);;`,
 		`*) m=$("$c" -c ` + shellQuoteSingle(pythonSocketConnect) + ` "$p" ` + seconds + ` 2>/dev/null);; esac;`,
-		`[ -n "$m" ] && { printf '` + socketConnectPrefix + `%s\n' "$m"; exit 0; };`,
+		`[ -n "$m" ] && break;`,
 		`done;`,
-		`echo ` + socketConnectNoneMarker,
-	}, " ")
-	// sh -c只保证脚本体的解释器: 外层命令sshd已交给登录shell, 可能是csh, 详见`remoteSocketForm`.
-	return "sh -c " + shellQuoteSingle(script)
+	}
+}
+
+func socketProbeSeconds() string {
+	return strconv.FormatFloat(socketProbeReadTimeout.Seconds(), 'f', 2, 64)
 }
 
 // pythonSocketConnect: 解释器体, 远端命令是单行, 所以用exec配\n把结构写全.
 // 体里只用双引号: 外层shell引用靠单引号, 混用会让引号逐层翻倍.
 // connect的失败靠异常读errno; 读用超时区分被持有与没答话就结束; 全程不发送任何字节.
+// errno为None的一档 (socket.timeout等) 归一成0: 结果词永远带数字, 解析端不必认第二种拼写.
 var pythonSocketConnect = "exec('" + strings.Join([]string{
 	`import errno,socket,sys`,
 	`p=sys.argv[1]`,
@@ -358,14 +398,14 @@ var pythonSocketConnect = "exec('" + strings.Join([]string{
 	`try:`,
 	` s.connect(p)`,
 	`except Exception as e:`,
-	` n=getattr(e,"errno",None)`,
+	` n=getattr(e,"errno",None) or 0`,
 	` print("` + socketConnectRefusedWord + `" if n==errno.ECONNREFUSED else "` + socketConnectAbsentWord + `" if n==errno.ENOENT else "` + socketConnectOtherWord + `-%s"%n)`,
 	` sys.exit(0)`,
 	`try:`,
 	` d=s.recv(64)`,
 	` print("` + socketConnectSpokeWord + `" if d else "` + socketConnectClosedWord + `")`,
 	`except Exception as e:`,
-	` print("` + socketConnectHeldWord + `" if isinstance(e,socket.timeout) else "` + socketConnectOtherWord + `-%s"%getattr(e,"errno",None))`,
+	` print("` + socketConnectHeldWord + `" if isinstance(e,socket.timeout) else "` + socketConnectOtherWord + `-%s"%(getattr(e,"errno",None) or 0))`,
 }, `\n`) + "')"
 
 // perlSocketConnect: 上面那条的perl版本, 同样的结果词; sysread返回undef是读错误而非结束.
@@ -411,7 +451,7 @@ func parseSocketForm(out string) socketForm {
 type socketConnectVerdict int
 
 const (
-	// connectNoVerdict: 没有可用的结果词 (解释器不可用, 或输出认不出来); 调用方退回sshd转发那条路.
+	// connectNoVerdict: 解释器不可用 (`none`), 或输出里没有任何结果词行; 调用方退回sshd转发那条路.
 	connectNoVerdict socketConnectVerdict = iota
 	// connectRefused: 连接被拒, 没人监听.
 	connectRefused
@@ -428,27 +468,34 @@ const (
 )
 
 // parseSocketConnectVerdict: 读分类命令打出的标记行, 整行匹配, 认不出的行 (横幅, 主机跑了别的) 都不算判定.
+// 标记前缀在而结果词认不出来时按`connectOther`收下: 检查确实收到了回答, 只是读不懂; 降级成
+// "没有解释器"会让调用方改走另一条分类, 那是给"没问成"准备的, 不该接手一个看不懂的回答.
 // 带errno的那条结果词是多变的, 按前缀读.
 func parseSocketConnectVerdict(out string) (socketConnectVerdict, int) {
 	for _, line := range strings.Split(out, "\n") {
-		word := strings.TrimSpace(line)
-		switch word {
-		case socketConnectPrefix + socketConnectRefusedWord:
+		rest, ok := strings.CutPrefix(strings.TrimSpace(line), socketConnectPrefix)
+		if !ok {
+			continue
+		}
+		switch rest {
+		case socketConnectNoneWord:
+			return connectNoVerdict, 0
+		case socketConnectRefusedWord:
 			return connectRefused, 0
-		case socketConnectPrefix + socketConnectAbsentWord:
+		case socketConnectAbsentWord:
 			return connectAbsent, 0
-		case socketConnectPrefix + socketConnectHeldWord:
+		case socketConnectHeldWord:
 			return connectHeld, 0
-		case socketConnectPrefix + socketConnectSpokeWord:
+		case socketConnectSpokeWord:
 			return connectSpoke, 0
-		case socketConnectPrefix + socketConnectClosedWord:
+		case socketConnectClosedWord:
 			return connectClosed, 0
 		}
-		if rest, ok := strings.CutPrefix(word, socketConnectPrefix+socketConnectOtherWord+"-"); ok {
-			if errno, err := strconv.Atoi(rest); err == nil {
-				return connectOther, errno
-			}
+		if errno, err := strconv.Atoi(strings.TrimPrefix(rest, socketConnectOtherWord+"-")); err == nil {
+			return connectOther, errno
 		}
+		// 词认不出 (含`other-`后不是数字, 如解释器吐出的`None`): 判不了, 但绝不算"没问成".
+		return connectOther, 0
 	}
 	return connectNoVerdict, 0
 }
@@ -487,10 +534,8 @@ func (s remoteSocketState) String() string {
 	return fmt.Sprintf("remoteSocketState(%d)", s)
 }
 
-// maySkipRemoteCheck: `--skip-remote-check`能否从这个状态起会话.
-// 规则看状态是怎么来的, 不看是哪个状态: 只覆盖"检查根本做不成" (主机问不到, 没有回答,
-// 或连接以读不出结论的错误失败), 路径自身给出的判定不由该flag推翻: 有监听者, 非socket文件,
-// 删不掉的残留都是; 不可写是另一种出路的问题 (换个路径), 因为写权限正是连接socket这个判定成立的前提.
+// maySkipRemoteCheck: `--skip-remote-check`只覆盖"检查根本做不成或分不出";
+// 路径自身给出的判定 (有监听者, 非socket, 删不掉的残留, 不可写) 不由该flag推翻.
 func (s remoteSocketState) maySkipRemoteCheck() bool {
 	return s == socketUnjudgeable
 }
@@ -516,9 +561,14 @@ func classifyRemoteSocketInUserDomain(sshArgs []string, remoteSocket string, run
 	return verdict, errno, nil
 }
 
-// 分类连接用的`ClearAllForwardings`取值,刻意与一次性查询连接相反:该项全有全无,
-// 置yes会把本连接所需的`-R`和两个`-L`一起清掉;置no只留下配置文件给该主机的转发,本就属于本次会话.
+// 会话与分类连接都要它: 两处的`-R` (与分类的`-L`) 不能被用户配置或参数清掉, 该项全有全无,
+// 置yes会把它们一起丢掉; 置no只留下配置文件给该主机的转发,本就属于本次会话.
+// 只有一次性查询连接用相反的`sshClearAllForwardings=yes` (详见`sshCommandArgs`).
 const sshKeepForwardings = "ClearAllForwardings=no"
+
+// 探测连接也强制它:任一转发立不起来 (本地端口被抢, 控制socket在远端绑不上) 就让ssh带自己的报错
+// 退出而不是静默留着;半截的连接要么白等到超时,要么把别的进程的应答读成远端路径的结局.
+const sshExitOnForwardFailure = "ExitOnForwardFailure=yes"
 
 type socketForwardSpec struct {
 	// sshd连到`controlPath`时发布的本地端口,承载正向控制
@@ -532,17 +582,16 @@ type socketForwardSpec struct {
 	holdPort int
 }
 
-// 分类连接的ssh参数:沿用调用方的连接参数到达同一主机,另加三个转发
-// (`-R`控制socket归远端,`-L`让sshd连到它,`-L`被测路径).
-// 路径位于`-L`/`-R`规格内,ssh会展开其中的%记号,故先转义,详见`percentEscape`.
-// 加`-N`是因为本连接只有转发;`ClearAllForwardings=no`的理由详见`sshKeepForwardings`.
+// 分类连接的ssh参数: 沿用调用方的参数到达同一主机, 另加三个转发 (控制, 控制回连, 被测路径).
+// 路径在`-L`/`-R`里会被ssh展开%记号, 故先转义 (详见`percentEscape`); `-N`因为本连接只有转发.
+// 两个强制的转发选项详见`sshKeepForwardings`与`sshExitOnForwardFailure`.
 func sshForwardArgs(sshArgs []string, spec socketForwardSpec) ([]string, error) {
 	destination, connFlags, err := ParseSSHArgs(sshArgs)
 	if err != nil {
 		return nil, err
 	}
-	args := make([]string, 0, len(connFlags)+12)
-	args = append(args, "-o", sshKeepForwardings, "-N")
+	args := make([]string, 0, len(connFlags)+14)
+	args = append(args, "-o", sshKeepForwardings, "-o", sshExitOnForwardFailure, "-N")
 	args = append(args, connFlags...)
 	args = append(args,
 		"-R", percentEscape(spec.controlPath)+":127.0.0.1:"+strconv.Itoa(spec.holdPort),
@@ -557,10 +606,8 @@ func sshForwardArgs(sshArgs []string, spec socketForwardSpec) ([]string, error) 
 // unix socket路径107字节的上限;又要有辨识度,免得被当成别人的socket.
 const controlSocketPrefix = ".gpg-agent-forward-"
 
-// 正向控制所用socket的远端路径:放在被测路径所在目录旁,sshd要绑该路径,
-// 该目录本就必须可写,于是问题值得问的场景里控制也一定绑得上.
-// 名字唯一,不会与被测路径或别的检查撞;结果不可用时报错而非截断:
-// 旁放不下控制socket的路径判不了,是拒绝,不是删除.
+// 正向控制的socket与被测路径同目录: sshd要绑该路径, 该目录本就必须可写.
+// 名字唯一且足够短, 免得越过unix socket路径上限; 放不下时判不了, 是拒绝而非截断.
 func controlSocketPath(remoteSocket string) (string, error) {
 	suffix, err := randomHex(6)
 	if err != nil {
@@ -602,13 +649,26 @@ const (
 type localConnKind int
 
 const (
-	// localUnclassifiable:连不上或ssh已退出,由此得不出关于远端路径的判定
+	// localUnclassifiable:连不上,ssh已退出,或读出了与远端路径无关的错误;由此得不出判定
 	localUnclassifiable localConnKind = iota
 	// localHeld:已连接,既无话语也不关闭
 	localHeld
-	// localClosed:已连接,连接没答话就结束了
+	// localClosed:已连接,对端结束且ssh还活着;同sshd那条路的"连接结束"
 	localClosed
 )
+
+// String: 让失败信息读作`localUnclassifiable`而不是`0`.
+func (k localConnKind) String() string {
+	switch k {
+	case localUnclassifiable:
+		return "localUnclassifiable"
+	case localHeld:
+		return "localHeld"
+	case localClosed:
+		return "localClosed"
+	}
+	return fmt.Sprintf("localConnKind(%d)", k)
+}
 
 // 分类等待ssh发布本地端口的时限:覆盖ssh自身的连接,故给得宽;
 // 预检发生在安装信号处理之前,答得慢的主机也要分类得出而非放弃.
@@ -630,7 +690,9 @@ func classifyRemoteSocket(sshArgs []string, remoteSocket, controlPath string) (s
 		return forwardUnjudgeable, err
 	}
 	defer hold.Close()
-	acceptAndHold(hold)
+	// 控制链走通的第一手证据: 连接抵达本端的hold. 有了它, 控制腿不必等满读超时 (详见`acceptAndHold`).
+	accepted := make(chan struct{}, 1)
+	acceptAndHold(hold, accepted)
 
 	controlPort, err := freeLoopbackPort()
 	if err != nil {
@@ -656,6 +718,9 @@ func classifyRemoteSocket(sshArgs []string, remoteSocket, controlPath string) (s
 	// 保留ssh关于被拒转发的输出:它指出该看哪一侧;用与查询连接相同的有界缓冲,话痨主机撑不大进程
 	var stderr boundedBuffer
 	cmd.Stderr = &stderr
+	// 同`runSSHQueryContext`: 后代 (ProxyCommand, wrapper) 可能抓着stderr管道不放, 没有它Wait等不到头,
+	// `exited`永不关闭, 下面两条腿都失去唯一的提前退出 (详见`sshWaitDelay`).
+	cmd.WaitDelay = sshWaitDelay
 	if err := cmd.Start(); err != nil {
 		return forwardUnjudgeable, err
 	}
@@ -673,7 +738,7 @@ func classifyRemoteSocket(sshArgs []string, remoteSocket, controlPath string) (s
 		}
 	}()
 
-	if kind := classifyLocalPort(controlPort, exited); kind != localHeld {
+	if kind := classifyLocalPort(controlPort, exited, accepted); kind != localHeld {
 		// 控制没走通:本地端口关闭或缺失说明不了远端路径什么,sshd拒绝stream-local连接
 		// 与无人监听的socket长得一模一样;ssh有话时附在后面.
 		detail := strings.TrimSpace(stderr.String())
@@ -683,7 +748,7 @@ func classifyRemoteSocket(sshArgs []string, remoteSocket, controlPath string) (s
 		return forwardUnjudgeable, fmt.Errorf(
 			"the control connection through %s was not established (%v)%s", controlPath, kind, detail)
 	}
-	switch classifyLocalPort(targetPort, exited) {
+	switch classifyLocalPort(targetPort, exited, nil) {
 	case localHeld:
 		return forwardLive, nil
 	case localClosed:
@@ -704,9 +769,9 @@ func lastLine(s string) string {
 	return lines[len(lines)-1]
 }
 
-// 端口是等来的而非假定:ssh在自身连接建立后才发布它,认证未完时什么都还没发布;
-// ssh已退出则提前结束等待,没发布过的端口不会再有.
-func classifyLocalPort(port int, exited <-chan struct{}) localConnKind {
+// 端口是等来的而非假定: ssh在自身连接建立后才发布它; ssh已退出则提前结束等待.
+// accepted非nil时是控制腿: 远端控制链走通会通报一次, 拿到它就不必等满`socketProbeReadTimeout`.
+func classifyLocalPort(port int, exited, accepted <-chan struct{}) localConnKind {
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	deadline := time.Now().Add(socketProbeDialTimeout)
 	var conn net.Conn
@@ -728,28 +793,69 @@ func classifyLocalPort(port int, exited <-chan struct{}) localConnKind {
 	}
 	defer conn.Close()
 
-	// 连接结束:无字节且无超时;连接被持有:读以超时告终.字节是第三种结果,也是独立答案:
-	// 对面有东西可对话,即为活路径.
 	if err := conn.SetReadDeadline(time.Now().Add(socketProbeReadTimeout)); err != nil {
 		return localUnclassifiable
 	}
+	if accepted == nil {
+		return readLocalKind(conn, exited)
+	}
+	// 读要留着兜"链没走通"的一侧: 那条路以连接结束呈现; 通报先到就以它为准.
+	outcome := make(chan localConnKind, 1)
+	go func() { outcome <- readLocalKind(conn, exited) }()
+	select {
+	case <-accepted:
+		return localHeld
+	case kind := <-outcome:
+		// 通报与结局同时到: 通报是更强的一手证据.
+		select {
+		case <-accepted:
+			return localHeld
+		default:
+		}
+		return kind
+	}
+}
+
+// readLocalKind: 连接读到的结局. 字节是独立答案: 对面有东西可对话, 即为活路径; 读以超时告终是
+// "被持有" (不说话的监听者就是这样). 只有"对端结束且ssh还活着"才算`localClosed`: 连接被重置,
+// 或读到结束/超时而ssh已经退出, 说明结局来自本地这一侧, 与远端路径无关 (详见`classifyLocalPort`).
+func readLocalKind(conn net.Conn, exited <-chan struct{}) localConnKind {
 	buf := make([]byte, 64)
 	n, err := conn.Read(buf)
 	if n > 0 {
 		return localHeld
 	}
-	if err == nil {
-		return localClosed
+	alive := true
+	select {
+	case <-exited:
+		alive = false
+	default:
 	}
-	if ne, ok := err.(net.Error); ok && ne.Timeout() {
+	switch {
+	case err == nil || errors.Is(err, io.EOF):
+		// 对端结束 (干净EOF, `net.Conn`把它报作`io.EOF`); ssh死了则这结局来自本地.
+		if !alive {
+			return localUnclassifiable
+		}
+		return localClosed
+	case isTimeout(err):
+		if !alive {
+			return localUnclassifiable
+		}
 		return localHeld
 	}
-	return localClosed
+	return localUnclassifiable
 }
 
-// 接受l上的连接并一直保持,直到l关闭;这是控制`-R`转发的本地落点:连接保持即证据,
-// 有意不说话,让控制与目标用同一种读法(持有或结束).
-func acceptAndHold(l net.Listener) {
+// isTimeout: 读错误是不是超时.
+func isTimeout(err error) bool {
+	ne, ok := err.(net.Error)
+	return ok && ne.Timeout()
+}
+
+// 接受l上的连接并一直保持,直到l关闭;这是控制`-R`转发的本地落点:连接保持即证据.
+// 第一个被接受时向accepted通报一次, 控制腿据此立刻得出结论.
+func acceptAndHold(l net.Listener, accepted chan<- struct{}) {
 	go func() {
 		var held []net.Conn
 		defer func() {
@@ -762,14 +868,17 @@ func acceptAndHold(l net.Listener) {
 			if err != nil {
 				return
 			}
+			select {
+			case accepted <- struct{}{}:
+			default:
+			}
 			held = append(held, c)
 		}
 	}()
 }
 
-// 返回一个无人监听的loopback端口;返回前已关闭,存在被别人抢走的窗口.
-// 不能用`ssh -L`的0端口绕开:ssh拒绝零本地端口("Bad local forwarding specification").
-// 窗口代价有界且朝安全方向:绑不上时ssh报错退出,等端口落空,分类做不成,检查拒绝.
+// 返回一个无人监听的loopback端口; 返回前已关闭, 存在被别人抢走的窗口.
+// 不能用`ssh -L`的0端口绕开 (ssh拒绝零本地端口); 窗口代价有界: 绑不上时探测连接带错退出.
 func freeLoopbackPort() (int, error) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -789,29 +898,35 @@ var (
 	classifyRemoteSocketForward    = classifyRemoteSocket
 )
 
+// hasMarkerLine: 输出里有没有某条独立成行的标记; 判定取的永远是整行, 不是扫子串.
+func hasMarkerLine(out, marker string) bool {
+	for _, line := range strings.Split(out, "\n") {
+		if strings.TrimSpace(line) == marker {
+			return true
+		}
+	}
+	return false
+}
+
 // 删除远端remoteSocket并报告是否已消失;两种结果都没报算删除失败,不算成功
 func removeRemoteSocket(sshArgs []string, remoteSocket string, run SSHCommandRunner) (bool, error) {
 	out, err := run(sshArgs, remoteSocketRemove(remoteSocket))
 	if err != nil {
 		return false, err
 	}
-	for _, line := range strings.Split(out, "\n") {
-		switch strings.TrimSpace(line) {
-		case socketReclaimedMarker:
-			return true, nil
-		case socketStuckMarker:
-			return false, nil
-		}
-	}
-	return false, nil
+	return hasMarkerLine(out, socketReclaimedMarker), nil
 }
 
+const (
+	startAnywayHint = "\n  Pass --skip-remote-check to start the session anyway, or --remote-socket PATH to use a different path."
+	otherPathHint   = "\n  Pass --remote-socket PATH to use a different path."
+)
+
 // 让sshd即将绑定的远端路径可用,不可用则说明原因.
-// 该路径是gpg找agent的地方:转发到它时,sshd的`StreamLocalBindUnlink`会顶掉那里的活socket占位,
-// gpg便静默连到别的agent,故活socket不覆盖;无人监听的遗留经确认无人应答后才删.
-// 确认分两步: 先让远端用户域里的解释器去连 (见`remoteSocketConnect`), 没有解释器可用时才退回
-// 让sshd自己连 (见`checkRemoteSocketByForward`). 仅error为nil才放行:`socketReclaimed`是已删遗留,
-// `socketUnjudgeable`与`socketUnwritable`亦拒绝;哪些状态可被`--skip-remote-check`放行的规则详见`maySkipRemoteCheck`.
+// 该路径是gpg找agent的地方: 活socket不能覆盖, 无人监听的遗留经确认无人应答后才删.
+// 确认先问远端用户域的连接 (见`remoteSocketConnect`), 没有解释器时才退回sshd自己连
+// (见`checkRemoteSocketByForward`, 它不删除); 删除只在"连接被拒"且同一趟里重验后发生
+// (见`remoteSocketReclaim`). 仅error为nil才放行, `--skip-remote-check`的规则见`maySkipRemoteCheck`.
 func CheckRemoteSocketFree(sshArgs []string, remoteSocket string, run SSHCommandRunner) (remoteSocketState, error) {
 	form, err := probeRemoteSocketForm(sshArgs, remoteSocket, run)
 	if err != nil {
@@ -822,26 +937,21 @@ func CheckRemoteSocketFree(sshArgs []string, remoteSocket string, run SSHCommand
 		return socketFree, nil
 	case formUnwritable:
 		return socketUnwritable, fmt.Errorf(
-			"%s on the remote host cannot be written by your user there, so whether anything is listening on it cannot be told from here.\n"+
-				"  Connecting to a socket needs write permission on it, and a connect the user may not make says nothing\n"+
-				"  about whether anything is listening: it fails either way, so this tool refuses rather than guess.\n"+
-				"  Do not delete it yourself to get past this: something may be listening on it, and protecting exactly\n"+
-				"  that is why this check exists. First see what is there and who owns it (ls -l %s), and make sure no\n"+
-				"  agent is using it.\n"+
-				"  Pass --remote-socket PATH to use a different path.",
+			"%s on the remote host is not writable by your user there, so a connect cannot tell a listener from a refused one.\n"+
+				"  Nothing was removed. Do not delete it yourself: something may be listening. Check it with ls -l %s."+
+				otherPathHint,
 			remoteSocket, shellQuoteSingle(remoteSocket))
 	case formNotASocket:
 		return socketNotASocket, fmt.Errorf(
 			"%s exists on the remote host and is not a socket, so it is not a leftover agent socket.\n"+
-				"  Refusing to remove it. Move it out of the way, or pass --remote-socket PATH to use a different path.",
+				"  Nothing was removed. Move it out of the way, or pass --remote-socket PATH to use a different path.",
 			remoteSocket)
 	case formUnknown:
 		return socketUnjudgeable, fmt.Errorf(
-			"could not check what is at %s on the remote host: the host did not answer.\n"+
-				"  A host with no sh, a login shell that cannot run the command, a shell whose printf does not read the \\NNN\n"+
-				"  escapes the path travels as, and a session whose output is filtered all look like this.\n"+
-				"  Starting without the check would let sshd bind over a live gpg-agent socket, and gpg would then follow the wrong agent.\n"+
-				"  Pass --skip-remote-check to start the session anyway, or --remote-socket PATH to use a different path.",
+			"could not check what is at %s on the remote host: the host did not answer\n"+
+				"  (no usable sh, a login shell that rejects the command, or filtered output).\n"+
+				"  Starting unchecked may let sshd bind over a live agent socket."+
+				startAnywayHint,
 			remoteSocket)
 	}
 
@@ -851,27 +961,28 @@ func CheckRemoteSocketFree(sshArgs []string, remoteSocket string, run SSHCommand
 	switch verdict {
 	case connectAbsent:
 		return socketFree, nil
-	case connectRefused, connectClosed:
+	case connectRefused:
 		return reclaimRemoteSocket(sshArgs, remoteSocket, run)
+	case connectClosed:
+		// 能连上就是有东西接受过连接; 那个东西可能就是正在关闭或重载的agent, 删了socket文件
+		// 它就丢了自己的路径. 与"有监听者"同样停下.
+		return socketLive, closedSocketError(remoteSocket)
 	case connectHeld, connectSpoke:
 		return socketLive, liveSocketError(remoteSocket)
 	case connectOther:
 		return socketUnjudgeable, fmt.Errorf(
-			"your user on the remote host could not connect to %s (errno %d from that host), so whether anything is\n"+
-				"  listening on it cannot be told from here. A user whose SELinux domain may not reach the socket, a listener\n"+
-				"  that accepts nothing, and a socket that changed under the check all look like this; nothing was removed.\n"+
-				"  Do not delete it yourself to get past this: something may be listening on it. First see what is there\n"+
-				"  (ls -l %s) and make sure no agent is using it.\n"+
-				"  Pass --skip-remote-check to start the session anyway, or --remote-socket PATH to use a different path.",
+			"your user on the remote host could not connect to %s (errno %d), so whether anything is listening is unknown\n"+
+				"  (SELinux may deny the connect, or the path may have changed). Nothing was removed; check it with ls -l %s."+
+				startAnywayHint,
 			remoteSocket, errno, shellQuoteSingle(remoteSocket))
 	}
 	// connectNoVerdict: 远端没有解释器能回报, 或它什么都没打出来; 退回sshd转发那条路.
 	return checkRemoteSocketByForward(sshArgs, remoteSocket, run)
 }
 
-// checkRemoteSocketByForward: 退回路径: 让远端sshd经stream-local转发自己连那个路径, 用正向控制兜住
-// "转发被拒"与"没人监听"无法区分这一点 (详见`remoteSocketForm`的文档).
-// 控制socket是与被测路径同目录的自建socket, 存在SELinux一类加固时sshd连不了它, 于是这条路判不出来.
+// checkRemoteSocketByForward: 退回路径: 让远端sshd经stream-local转发自己连那个路径, 用正向
+// 控制证明这类连接本身是允许的. 它从不删除: "连接结束"分不开"没人监听"与"域策略拒绝的connect";
+// 控制socket与被测路径同目录, 存在SELinux一类加固时sshd连不了它, 于是这条路判不出来.
 func checkRemoteSocketByForward(sshArgs []string, remoteSocket string, run SSHCommandRunner) (remoteSocketState, error) {
 	control, err := controlSocketPath(remoteSocket)
 	if err != nil {
@@ -883,59 +994,93 @@ func checkRemoteSocketByForward(sshArgs []string, remoteSocket string, run SSHCo
 	removeRemoteSocketBestEffort(sshArgs, control, run)
 	if err != nil {
 		return socketUnjudgeable, fmt.Errorf(
-			"could not tell whether %s on the remote host is in use: nothing on that host reported on the path through\n"+
-				"  the user-domain check (no python3, python or perl found, or the command did not run), and the fallback\n"+
-				"  that has the host's own sshd connect to it did not report either: %v.\n"+
-				"  That fallback creates a socket next to the path and has the host connect to it, twice; it needs\n"+
-				"  stream-local forwarding in both directions, so an sshd that restricts it (AllowStreamLocalForwarding\n"+
-				"  no, local or remote, or PermitOpen limits on the connect) refuses one of them, and so does an sshd\n"+
-				"  that its own SELinux policy stops from connecting to sockets it bound itself (Fedora's sshd_session_t\n"+
-				"  cannot connect to sshd_session_t sockets). A refusal is indistinguishable from a socket nothing is\n"+
-				"  listening on, so nothing was removed.\n"+
-				"  Pass --skip-remote-check to start the session anyway, or --remote-socket PATH to use a different path.",
+			"could not tell whether %s on the remote host is in use: no interpreter reported on it, and the sshd fallback failed: %v.\n"+
+				"  The fallback needs stream-local forwarding both ways; an sshd that restricts it, or its own SELinux policy\n"+
+				"  forbidding connections to sockets it bound, fails the same way. Nothing was removed."+
+				startAnywayHint,
 			remoteSocket, err)
 	}
 	switch verdict {
 	case forwardLive:
 		return socketLive, liveSocketError(remoteSocket)
 	case forwardDead:
-		return reclaimRemoteSocket(sshArgs, remoteSocket, run)
+		// 这条路判不了"没人监听": 域策略拒绝的connect与没人监听同样以连接结束呈现, 对照在手也分不开.
+		return socketUnjudgeable, fmt.Errorf(
+			"could not tell whether %s on the remote host is in use: the fallback check saw the connection end,\n"+
+				"  where nothing listening and a connect the sshd's own domain may not make look the same. Nothing was removed."+
+				startAnywayHint,
+			remoteSocket)
 	default: // forwardUnjudgeable:没有得到关于该路径的判定
 		return socketUnjudgeable, fmt.Errorf(
 			"could not tell whether %s on the remote host is in use: the check could not make its connection.\n"+
-				"  Nothing was removed.\n"+
-				"  Pass --skip-remote-check to start the session anyway, or --remote-socket PATH to use a different path.",
+				"  Nothing was removed."+
+				startAnywayHint,
 			remoteSocket)
 	}
 }
 
 // reclaimRemoteSocket: 删掉判定为遗留的socket; 删不掉就不放行, 路径上还挡着东西.
+// 删除命令自带一次重新分类 (详见`remoteSocketReclaim`), 第一趟判定与删除之间的窗口由它兜住.
 func reclaimRemoteSocket(sshArgs []string, remoteSocket string, run SSHCommandRunner) (remoteSocketState, error) {
-	removed, err := removeRemoteSocket(sshArgs, remoteSocket, run)
+	out, err := run(sshArgs, remoteSocketReclaim(remoteSocket))
 	if err != nil {
-		return socketStuck, fmt.Errorf(
-			"a socket nothing is listening on is left at %s on the remote host, and removing it failed: %v.\n"+
-				"  Remove it there, or pass --remote-socket PATH to use a different path.",
+		return socketUnjudgeable, fmt.Errorf(
+			"a socket nothing was listening on is left at %s on the remote host, and re-checking it before removal failed: %v.\n"+
+				"  Nothing was removed."+startAnywayHint,
 			remoteSocket, err)
 	}
-	if !removed {
-		return socketStuck, fmt.Errorf(
-			"a socket nothing is listening on is left at %s on the remote host, and it could not be removed.\n"+
-				"  Remove it there, or pass --remote-socket PATH to use a different path.",
+	verdict, _ := parseSocketConnectVerdict(out)
+	switch verdict {
+	case connectAbsent:
+		// 两次分类之间路径没了: 健康, 没有要删的东西.
+		return socketFree, nil
+	case connectRefused:
+		if hasMarkerLine(out, socketReclaimedMarker) {
+			return socketReclaimed, nil
+		}
+		if hasMarkerLine(out, socketStuckMarker) {
+			return socketStuck, fmt.Errorf(
+				"a socket nothing is listening on is left at %s on the remote host, and it could not be removed."+
+					otherPathHint,
+				remoteSocket)
+		}
+		// 重验是拒绝, 但删除没给出结果行: 命令没跑完, 删没删成无从知道.
+		return socketUnjudgeable, fmt.Errorf(
+			"a socket nothing was listening on is left at %s on the remote host, and whether removing it succeeded is unknown."+
+				startAnywayHint,
+			remoteSocket)
+	case connectHeld, connectSpoke, connectClosed:
+		return socketLive, fmt.Errorf(
+			"%s on the remote host was not in use a moment ago, but something bound it before it could be removed;\n"+
+				"  nothing was removed. Run the check again, or pass --remote-socket PATH to use a different path.",
+			remoteSocket)
+	default: // connectOther, connectNoVerdict: 重验没答上来 (解释器不见了, 或回答读不懂)
+		return socketUnjudgeable, fmt.Errorf(
+			"a socket nothing was listening on is left at %s on the remote host, and the re-check before removal\n"+
+				"  could not be made (no interpreter answered, or its answer could not be read); nothing was removed."+
+				startAnywayHint,
 			remoteSocket)
 	}
-	return socketReclaimed, nil
+}
+
+// closedSocketError: 连接被接受后又立刻结束时不放行的说明.
+func closedSocketError(remoteSocket string) error {
+	return fmt.Errorf(
+		"something at %s on the remote host accepted the connection and then ended it without a word;\n"+
+			"  likely that host's own gpg-agent stopping, reloading, or at its connection limit. Nothing was removed.\n"+
+			"  Stop that agent (gpgconf --kill gpg-agent) and retry, or pass --remote-socket PATH.",
+		remoteSocket)
 }
 
 // liveSocketError: 路径上有监听者时不放行的说明; 两条分类路都给出同一个判定.
 func liveSocketError(remoteSocket string) error {
 	return fmt.Errorf(
-		"%s already exists on the remote host, so it is in use by that host's own gpg-agent.\n"+
+		"%s already exists on the remote host, in use by that host's own gpg-agent.\n"+
 			"  Forwarding onto it would make gpg talk to the remote agent instead of the Windows one.\n"+
 			"  Stop the remote agent first:\n"+
 			"      gpgconf --kill gpg-agent\n"+
 			"      echo no-autostart >> ~/.gnupg/gpg.conf\n"+
-			"  (and remove the leftover socket if it survives: rm -f -- %s)\n"+
+			"  (remove the leftover socket if it survives: rm -f -- %s)\n"+
 			"  Pass --remote-socket PATH to use a different path instead.",
 		remoteSocket, shellQuoteSingle(remoteSocket))
 }
@@ -946,15 +1091,12 @@ func removeRemoteSocketBestEffort(sshArgs []string, path string, run SSHCommandR
 	_, _ = removeRemoteSocket(sshArgs, path, run)
 }
 
-// `sshWaitDelay`:ssh进程消失后Wait最多再等多久它的输出管道.ssh启动的命令可能比它活得久
-// (`ProxyCommand`,wrapper,sshd认证后fork的守护进程),后代持有继承的stdout,复制管道的
-// goroutine要等最后一个持有者退出;不设它超时杀不掉等待,等于没有超时.
+// `sshWaitDelay`: ssh消失后Wait最多再等多久它的输出管道. 后代 (ProxyCommand, wrapper,
+// sshd fork的守护进程) 持有继承的stdout, 不设它等待就杀不掉.
 const sshWaitDelay = 200 * time.Millisecond
 
-// `sshQueryTimeout`:一次性查询的时限,覆盖整次调用(含ssh自己的连接),发现连接与每个探针.
-// 远端只跑几条shell内建命令,工作量很小.余量留给负载高的主机,20秒足够,
-// 又不至于久等完全不答的主机.预检跑在信号处理安装之前,不返回的查询无法被中断.
-// 会话自己的ssh不受此限,它持续到会话结束.
+// `sshQueryTimeout`: 一次性查询的时限, 含ssh自己的连接与每个探针. 远端只跑shell内建命令,
+// 20秒留给负载高的主机; 预检跑在信号处理安装之前, 不返回的查询无法被中断.
 const sshQueryTimeout = 20 * time.Second
 
 // 构造一次性查询的ssh参数:丢掉会阻止远端命令运行的选项,并清掉会改变主机面貌的转发.
@@ -987,10 +1129,9 @@ func runSSHQuery(args []string) (string, error) {
 	return runSSHQueryContext(ctx, args)
 }
 
-// 一次性远端命令只有这里启动ssh,超时与等待延迟都在这一处施加.
-// WaitDelay截断的等待不是失败的查询:只有ssh成功退出而它留下的进程仍持有输出管道时
-// 才报`ErrWaitDelay`,已收集的输出就是ssh的回答;无判定行不等于判定,两个调用方都拒绝.
-// 两个流都走有界缓冲(同中继日志),话痨主机撑不大本进程;缓冲留尾部,而答案恰在尾部.
+// 一次性远端命令只有这里启动ssh, 超时与等待延迟都在这一处施加.
+// WaitDelay截断的等待不是失败的查询: 已收集的输出就是ssh的回答; 无判定行由调用方拒绝.
+// 两个流都走有界缓冲, 话痨主机撑不大本进程; 缓冲留尾部, 而答案恰在尾部.
 func runSSHQueryContext(ctx context.Context, args []string) (string, error) {
 	cmd := exec.CommandContext(ctx, "ssh", args...)
 	cmd.WaitDelay = sshWaitDelay

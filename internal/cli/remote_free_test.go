@@ -20,10 +20,11 @@ func runForm(marker string) SSHCommandRunner {
 }
 
 // `runFormThenRemoval`让表单命令与删除命令各答各的, 测试按内容分辨两者.
+// 删除命令自带重验, 所以它先答一行"连接被拒"的结果词再答删除结果 (详见`remoteSocketReclaim`).
 func runFormThenRemoval(formMarker, removalMarker string) SSHCommandRunner {
 	return func(_ []string, remoteCommand string) (string, error) {
 		if strings.Contains(remoteCommand, "rm -f") {
-			return removalMarker + "\n", nil
+			return socketConnectPrefix + socketConnectRefusedWord + "\n" + removalMarker + "\n", nil
 		}
 		return formMarker + "\n", nil
 	}
@@ -50,7 +51,8 @@ func withUserDomainClassification(t *testing.T, verdict socketConnectVerdict, er
 	t.Cleanup(func() { classifyRemoteSocketUserDomain = old })
 }
 
-// 用户域的判定就是判决本身: 每种结果直接映射状态, 只有"没有结果词"才退回sshd转发.
+// 用户域的判定就是判决本身: 每种结果直接映射状态, 只有"没有结果词"才退回sshd转发;
+// "连接被拒"是唯一走到删除的一支, 且删除命令自带重验 (详见`remoteSocketReclaim`).
 func TestCheckRemoteSocketFreeUsesTheUserDomainVerdict(t *testing.T) {
 	const socket = "/run/user/1000/gnupg/S.gpg-agent"
 	cases := []struct {
@@ -62,7 +64,7 @@ func TestCheckRemoteSocketFreeUsesTheUserDomainVerdict(t *testing.T) {
 		wantHint  string
 	}{
 		{"a leftover", connectRefused, 0, socketReclaimed, false, ""},
-		{"a socket that ends without a word", connectClosed, 0, socketReclaimed, false, ""},
+		{"a socket that ends without a word", connectClosed, 0, socketLive, true, "accepted the connection"},
 		{"a path that is not there any more", connectAbsent, 0, socketFree, false, ""},
 		{"a live socket", connectHeld, 0, socketLive, true, "no-autostart"},
 		{"a socket that greets", connectSpoke, 0, socketLive, true, "no-autostart"},
@@ -89,14 +91,15 @@ func TestCheckRemoteSocketFreeUsesTheUserDomainVerdict(t *testing.T) {
 	}
 }
 
-// 用户域那步给不出判定 (没有解释器, 或它什么都没打出来) 时才走sshd转发; 那条路仍然有效,
-// 所以主路判不了不等于检查做不成.
+// 用户域那步给不出判定 (没有解释器, 或它什么都没打出来) 时才走sshd转发; 那条退路判"连接结束"时
+// 已经不删——域策略拒绝的connect与被拒无从区分, 删除不能由它授权 (详见`checkRemoteSocketByForward`),
+// 只能判不了, 开关交给用户.
 func TestCheckRemoteSocketFreeFallsBackToTheForwardingCheck(t *testing.T) {
 	var commands []string
 	run := func(_ []string, remoteCommand string) (string, error) {
 		commands = append(commands, remoteCommand)
 		if strings.Contains(remoteCommand, "rm -f") && !isControlSocketRemoval(t, remoteCommand) {
-			return socketReclaimedMarker + "\n", nil
+			t.Errorf("the fallback removed the path under test, which its verdict cannot authorize: %s", remoteCommand)
 		}
 		return socketSocketMarker + "\n", nil
 	}
@@ -104,21 +107,17 @@ func TestCheckRemoteSocketFreeFallsBackToTheForwardingCheck(t *testing.T) {
 	withClassification(t, forwardDead, nil)
 
 	state, err := CheckRemoteSocketFree([]string{"host"}, "/run/user/1000/gnupg/S.gpg-agent", run)
-	if err != nil {
-		t.Fatalf("CheckRemoteSocketFree() error = %v, want the fallback to reclaim the leftover", err)
+	if err == nil {
+		t.Fatal("CheckRemoteSocketFree() error = nil, want a refusal: the fallback cannot tell a dead socket from a refused connect")
 	}
-	if state != socketReclaimed {
-		t.Errorf("state = %v, want socketReclaimed", state)
+	if state != socketUnjudgeable {
+		t.Errorf("state = %v, want socketUnjudgeable", state)
 	}
-	// 判定的来源必须是那条路: 删除命令跑过, 且删的是被测路径而不是控制socket.
-	var removals int
-	for _, c := range commands {
-		if strings.Contains(c, "rm -f") && !isControlSocketRemoval(t, c) {
-			removals++
-		}
+	if !strings.Contains(err.Error(), "--skip-remote-check") {
+		t.Errorf("error %v should name --skip-remote-check as the way to start anyway", err)
 	}
-	if removals != 1 {
-		t.Errorf("removals of the path under test = %d, want the fallback's verdict to reclaim it once", removals)
+	if len(commands) == 0 {
+		t.Error("no remote command was run at all, so this proves nothing about what was not removed")
 	}
 }
 
@@ -128,7 +127,7 @@ func TestCheckRemoteSocketFreeLeavesTheForwardingPathAloneWhenTheUserDomainDecid
 	run := func(_ []string, remoteCommand string) (string, error) {
 		commands = append(commands, remoteCommand)
 		if strings.Contains(remoteCommand, "rm -f") {
-			return socketReclaimedMarker + "\n", nil
+			return socketConnectPrefix + socketConnectRefusedWord + "\n" + socketReclaimedMarker + "\n", nil
 		}
 		return socketSocketMarker + "\n", nil
 	}
@@ -157,8 +156,9 @@ func TestCheckRemoteSocketFreeAcceptsAFreePath(t *testing.T) {
 }
 
 // 无人监听的socket是上次会话的遗留, 直接删除让下一次会话能绑定, 无需任何开关.
+// 判定来自用户域的解释器 (这里替换成"连接被拒"); 删除命令自带重验.
 func TestCheckRemoteSocketFreeReclaimsALeftover(t *testing.T) {
-	withClassification(t, forwardDead, nil)
+	withUserDomainClassification(t, connectRefused, 0, nil)
 	state, err := CheckRemoteSocketFree([]string{"host"}, "/run/user/1000/gnupg/S.gpg-agent",
 		runFormThenRemoval(socketSocketMarker, socketReclaimedMarker))
 	if err != nil {
@@ -166,6 +166,29 @@ func TestCheckRemoteSocketFreeReclaimsALeftover(t *testing.T) {
 	}
 	if state != socketReclaimed {
 		t.Errorf("state = %v, want socketReclaimed", state)
+	}
+}
+
+// 第一趟判"没人监听"与删除之间的窗口里路径被绑上了 (另一个会话, 或主机自己把agent拉了起来):
+// 删除命令的重验拿到held, 删除不能做——那正是判定与动作分离会留出的TOCTOU窗口.
+func TestCheckRemoteSocketFreeRefusesWhenSomethingBindsBeforeTheRemoval(t *testing.T) {
+	run := func(_ []string, remoteCommand string) (string, error) {
+		if strings.Contains(remoteCommand, "rm -f") {
+			return socketConnectPrefix + socketConnectHeldWord + "\n", nil
+		}
+		return socketSocketMarker + "\n", nil
+	}
+	withUserDomainClassification(t, connectRefused, 0, nil)
+
+	state, err := CheckRemoteSocketFree([]string{"host"}, "/run/user/1000/gnupg/S.gpg-agent", run)
+	if err == nil {
+		t.Fatal("CheckRemoteSocketFree() error = nil, want a refusal when the path was bound before the removal")
+	}
+	if state != socketLive {
+		t.Errorf("state = %v, want socketLive", state)
+	}
+	if !strings.Contains(err.Error(), "not in use a moment ago") {
+		t.Errorf("error %v should say the path was bound between the check and the removal", err)
 	}
 }
 
@@ -241,8 +264,8 @@ func TestCheckRemoteSocketFreeRefusesAPathItCannotWrite(t *testing.T) {
 	if err == nil {
 		t.Fatal("CheckRemoteSocketFree() error = nil, want a refusal for a path this user cannot write")
 	}
-	if !strings.Contains(err.Error(), "cannot be written") {
-		t.Errorf("error %v should say the path cannot be written", err)
+	if !strings.Contains(err.Error(), "not writable") {
+		t.Errorf("error %v should say the path is not writable", err)
 	}
 	if !strings.Contains(err.Error(), "--remote-socket") {
 		t.Errorf("error %v should name --remote-socket, the way that actually works here", err)
@@ -266,7 +289,7 @@ func TestCheckRemoteSocketFreeRefusesAPathItCannotWrite(t *testing.T) {
 // 所以连接的"没人应答"证明不了文件删得掉; 删除结果才是最后判据,
 // 本测试直接驱动该结果, 不经过真实主机.
 func TestCheckRemoteSocketFreeRefusesAStuckSocket(t *testing.T) {
-	withClassification(t, forwardDead, nil)
+	withUserDomainClassification(t, connectRefused, 0, nil)
 	state, err := CheckRemoteSocketFree([]string{"host"}, "/run/user/1000/gnupg/S.gpg-agent",
 		runFormThenRemoval(socketSocketMarker, socketStuckMarker))
 	if err == nil {
@@ -311,18 +334,23 @@ func TestCheckRemoteSocketFreeIgnoresBannerMentioningAMarkerWord(t *testing.T) {
 // 活socket, 非socket文件, 删不掉的socket的报错都不得提供它.
 func TestCheckRemoteSocketFreeOffersNoSkipForAVerdictItReached(t *testing.T) {
 	cases := []struct {
-		name     string
-		form     string
-		verdict  socketForwardVerdict
-		removal  string
-		wantWant string
+		name       string
+		form       string
+		verdict    socketForwardVerdict
+		removal    string
+		userDomain bool
+		wantWant   string
 	}{
-		{"a live socket", socketSocketMarker, forwardLive, "", "in use"},
-		{"a file that is not a socket", socketNotASocketMarker, forwardLive, "", "not a socket"},
-		{"a socket that could not be removed", socketSocketMarker, forwardDead, socketStuckMarker, "could not be removed"},
+		{"a live socket", socketSocketMarker, forwardLive, "", false, "in use"},
+		{"a file that is not a socket", socketNotASocketMarker, forwardLive, "", false, "not a socket"},
+		{"a socket that could not be removed", socketSocketMarker, forwardUnjudgeable, socketStuckMarker, true, "could not be removed"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.userDomain {
+				// 删除只由用户域的"连接被拒"支触发; 删不掉是那条链上的结局.
+				withUserDomainClassification(t, connectRefused, 0, nil)
+			}
 			withClassification(t, tc.verdict, nil)
 			_, err := CheckRemoteSocketFree([]string{"host"}, "/run/user/1000/gnupg/S.gpg-agent",
 				runFormThenRemoval(tc.form, tc.removal))
@@ -369,17 +397,41 @@ func TestCheckRemoteSocketFreeMessagesHaveNoFormatLeftovers(t *testing.T) {
 	withClassification(t, forwardUnjudgeable, errors.New("the control connection was not established"))
 	classifyErrState, classifyErr := CheckRemoteSocketFree([]string{"host"}, path, runForm(socketSocketMarker))
 
-	// 两条卡死socket消息(删除报失败, runner失败删不成), 都把`remoteSocket`及其错误折进模板.
+	// 兜底路径判"连接结束": 不删, 判不了 (详见`checkRemoteSocketByForward`).
 	withClassification(t, forwardDead, nil)
+	fallbackDeadState, fallbackDeadErr := CheckRemoteSocketFree([]string{"host"}, path, runForm(socketSocketMarker))
+
+	// 用户域各支的用户可见文本.
+	withUserDomainClassification(t, connectClosed, 0, nil)
+	closedState, closedErr := CheckRemoteSocketFree([]string{"host"}, path, runForm(socketSocketMarker))
+
+	withUserDomainClassification(t, connectRefused, 0, nil)
 	stuckState, stuckErr := CheckRemoteSocketFree([]string{"host"}, path,
 		runFormThenRemoval(socketSocketMarker, socketStuckMarker))
-	removalErrRun := func(_ []string, remoteCommand string) (string, error) {
+	// 重验看到监听者 (路径在缝隙里被绑上).
+	appearedRun := func(_ []string, remoteCommand string) (string, error) {
+		if strings.Contains(remoteCommand, "rm -f") {
+			return socketConnectPrefix + socketConnectHeldWord + "\n", nil
+		}
+		return socketSocketMarker + "\n", nil
+	}
+	appearedState, appearedErr := CheckRemoteSocketFree([]string{"host"}, path, appearedRun)
+	// 重验是拒绝, 但删除没给出结果行 (命令没跑完).
+	noOutcomeRun := func(_ []string, remoteCommand string) (string, error) {
+		if strings.Contains(remoteCommand, "rm -f") {
+			return socketConnectPrefix + socketConnectRefusedWord + "\n", nil
+		}
+		return socketSocketMarker + "\n", nil
+	}
+	noOutcomeState, noOutcomeErr := CheckRemoteSocketFree([]string{"host"}, path, noOutcomeRun)
+	// 重验那趟ssh失败.
+	recheckErrRun := func(_ []string, remoteCommand string) (string, error) {
 		if strings.Contains(remoteCommand, "rm -f") {
 			return "", errors.New("ssh: connection failed")
 		}
 		return socketSocketMarker + "\n", nil
 	}
-	failedState, failedErr := CheckRemoteSocketFree([]string{"host"}, path, removalErrRun)
+	recheckErrState, recheckErr := CheckRemoteSocketFree([]string{"host"}, path, recheckErrRun)
 
 	messages := []struct {
 		name  string
@@ -394,8 +446,12 @@ func TestCheckRemoteSocketFreeMessagesHaveNoFormatLeftovers(t *testing.T) {
 		{"a probe whose ssh failed", probeErrState, probeErr},
 		{"no verdict and no error to report", unjudgeableState, unjudgeableErr},
 		{"no verdict with an error to report", classifyErrState, classifyErr},
+		{"a fallback that saw the connection end", fallbackDeadState, fallbackDeadErr},
+		{"a socket that ends without a word", closedState, closedErr},
 		{"a leftover that could not be removed", stuckState, stuckErr},
-		{"a removal whose ssh failed", failedState, failedErr},
+		{"a removal whose re-check saw a listener", appearedState, appearedErr},
+		{"a removal whose re-check gave no outcome", noOutcomeState, noOutcomeErr},
+		{"a removal whose re-check could not run", recheckErrState, recheckErr},
 	}
 	// 一个用例报不出错只算它自己失败, 循环继续: 缺一条消息不能盖住其余用例.
 	for _, m := range messages {
