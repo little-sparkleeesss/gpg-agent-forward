@@ -10,17 +10,18 @@ import (
 // `DefaultRelayPort`是relay监听的loopback端口: 数字取好记的, 被占用时用`--port`改.
 const DefaultRelayPort = 29173
 
-// 用参数向量而不是shell字符串: 保住用户自己的ssh参数, 无引号与注入之虞.
-// `-R`的参数经ssh的token展开(认识`%h`, `%d`等, 不认识的会拒绝启动), 故路径里的`%`要
-// 翻倍转义, 否则ssh监听的是展开结果而非探针查过的路径, 两个不同的socket, 其中一个由
-// 路径里的一个字节决定. 用户没配`ExitOnForwardFailure`时补上: 缺了它失败静默, ssh只
-// 警告并保持会话, 签名会悄悄改用远端主机上的agent, 用户却拿到有效签名, 想不到YubiKey从未参与.
+// 用参数向量而不是shell字符串: 保住用户参数, 无引号与注入之虞.
+// `-R`的路径经ssh的token展开, 路径里的`%`要翻倍转义, 否则监听的是展开结果而非探针查过的路径.
+// 用户没配`ExitOnForwardFailure`时补上: 缺了它失败静默, 签名会悄悄改用远端agent.
+// `ClearAllForwardings=no`排最前: 该项连命令行上的`-R`一起清, 标量选项取先读到的值
+// (详见`sshKeepForwardings`).
 func BuildSSHArgs(userArgs []string, remoteSocket string, port int) []string {
 	spec := fmt.Sprintf("%s:127.0.0.1:%d", percentEscape(remoteSocket), port)
-	args := make([]string, 0, len(userArgs)+4)
+	args := make([]string, 0, len(userArgs)+6)
+	args = append(args, "-o", sshKeepForwardings)
 	args = append(args, "-R", spec)
 	if !userSetForwardFailure(userArgs) {
-		args = append(args, "-o", "ExitOnForwardFailure=yes")
+		args = append(args, "-o", sshExitOnForwardFailure)
 	}
 	args = append(args, userArgs...)
 	return args
@@ -31,14 +32,15 @@ func percentEscape(s string) string {
 	return strings.ReplaceAll(s, "%", "%%")
 }
 
-// 用户已显式设置它时沿用它, 不追加; ssh接受的任一写法都算.
+// `ExitOnForwardFailure`在`-o`关键字里的拼写, 小写; 关键字一律按这种拼写比较, 详见`sshOptionKey`.
+const exitOnForwardFailureKey = "exitonforwardfailure"
+
+// 用户已显式设置它时沿用它, 不追加; 只看`-o`真设的选项: 目的主机, `ProxyCommand`的值,
+// 远端命令里的字样都不是它, ssh自己也不把这些地方读作选项.
 func userSetForwardFailure(userArgs []string) bool {
-	for i := 0; i < len(userArgs); i++ {
-		a := userArgs[i]
-		if strings.Contains(a, "ExitOnForwardFailure") {
-			return true
-		}
-		if a == "-o" && i+1 < len(userArgs) && strings.Contains(userArgs[i+1], "ExitOnForwardFailure") {
+	_, _, optionKeys := scanSSHUserArgs(userArgs)
+	for _, key := range optionKeys {
+		if key == exitOnForwardFailureKey {
 			return true
 		}
 	}
@@ -66,12 +68,25 @@ var sshOwnBoolFlags = map[string]bool{
 
 // ssh自带`-N`, `-p`, `-i`, `-o`, 交给通用flag解析器会被拒; 这里只消费自己认识的选项,
 // 其余原样透传并保持顺序; `--`结束gpg-agent-forward的解析.
+// 消费只在ssh眼里的选项区里进行, 边界详见`scanSSHUserArgs`: 目的地之后ssh仍会重排选项,
+// 但远端命令起点之后的一切都是远端命令的参数, 在那里消费会剥掉用户命令自己的参数.
 func SplitSSHArgs(args []string) (own, through []string) {
-	for i := 0; i < len(args); i++ {
+	own, through, _ = scanSSHUserArgs(args)
+	return own, through
+}
+
+// scanSSHUserArgs: 按ssh自己的语法扫一遍`ssh`子命令的参数, 分成own与through, 并取回
+// 选项区里每个`-o`设置的关键字 (小写, 用`sshOptionKey`读).
+// 选项区一直延伸到远端命令起点: 第一个非选项参数是目标主机, 之后ssh仍会重排选项
+// (`ssh host -p 2222`合法), 那里的gaf选项照旧归own; 但目的地之后第一个非选项参数起
+// 就是远端命令, 其后的一切原样进through, 长得像选项也不再解析: ssh自己也不会把它当选项.
+func scanSSHUserArgs(args []string) (own, through, optionKeys []string) {
+	haveDest := false
+	for i := 0; i < len(args); {
 		a := args[i]
 		if a == "--" {
 			through = append(through, args[i+1:]...)
-			return own, through
+			return own, through, optionKeys
 		}
 		name := a
 		hasValue := false
@@ -84,15 +99,68 @@ func SplitSSHArgs(args []string) (own, through []string) {
 				i++
 				own = append(own, args[i])
 			}
+			i++
 			continue
 		}
 		if sshOwnBoolFlags[name] {
 			own = append(own, a)
+			i++
 			continue
 		}
-		through = append(through, a)
+		// ssh眼里的非选项 (空串与`-`同, 详见`ParseSSHArgs`): 第一个是目标主机, 目的地之后
+		// 的下一个就是远端命令起点, 它和它后面的一切都只原样交给ssh.
+		if a == "" || a == "-" || a[0] != '-' {
+			if haveDest {
+				through = append(through, args[i:]...)
+				return own, through, optionKeys
+			}
+			haveDest = true
+			through = append(through, a)
+			i++
+			continue
+		}
+		// 值型选项连它的取值一起交出去: 漏掉取值, 那个值会被当成目标主机或命令起点.
+		span, key := sshOptionSpan(args, i)
+		if key != "" {
+			optionKeys = append(optionKeys, key)
+		}
+		through = append(through, args[i:i+span]...)
+		i += span
 	}
-	return own, through
+	return own, through, optionKeys
+}
+
+// sshOptionSpan: args[i] (以`-`开头) 按ssh的读法是一个选项时, 返回它连同取值占的参数个数
+// (附着形1个, 分离形2个; 不会越过向量末尾) 和它用`-o`设置的关键字 (小写); 取值字母与簇写
+// 读法同`ParseSSHArgs`, 选项表是`sshFlagTakesValue`.
+// 取值要整个跳过: 漏掉它, 那个值会被当成目标主机或远端命令起点, 后面的gaf选项就不再被消费.
+// `--option`是`-o`的GNU式拼写 (ssh自己会拒掉它); 它的值同样跳过, 免得被读成目标主机,
+// 但它不算设置了关键字, 那个拼写到不了ssh.
+func sshOptionSpan(args []string, i int) (span int, optionKey string) {
+	a := args[i]
+	if a == "--option" || strings.HasPrefix(a, "--option=") {
+		if a == "--option" && i+1 < len(args) {
+			return 2, ""
+		}
+		return 1, ""
+	}
+	group := a[1:]
+	for j := 0; j < len(group); j++ {
+		c := group[j]
+		if !sshFlagTakesValue[c] {
+			continue
+		}
+		value := group[j+1:]
+		span = 1
+		if value == "" && i+1 < len(args) {
+			value, span = args[i+1], 2
+		}
+		if c == 'o' {
+			optionKey = sshOptionKey(value)
+		}
+		return span, optionKey
+	}
+	return 1, ""
 }
 
 func indexByte(s string, c byte) int {

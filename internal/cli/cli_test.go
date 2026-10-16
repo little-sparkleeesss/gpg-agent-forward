@@ -15,6 +15,7 @@ func TestBuildSSHArgsInsertsRemoteForward(t *testing.T) {
 		29173,
 	)
 	want := []string{
+		"-o", "ClearAllForwardings=no",
 		"-R", "/run/user/1000/gnupg/S.gpg-agent:127.0.0.1:29173",
 		"-o", "ExitOnForwardFailure=yes",
 		"-p", "22", "dev@example.com",
@@ -39,16 +40,47 @@ func TestBuildSSHArgsFailsLoudlyWhenForwardFails(t *testing.T) {
 }
 
 func TestBuildSSHArgsRespectsUserForwardFailureChoice(t *testing.T) {
-	// 用户已显式设置这个选项时就沿用它, 不追加冲突值.
+	// 用户已显式设置这个选项时就沿用它, 不追加冲突值; ssh把目的地之后的参数也当选项
+	// (重排), 故那里设的同样算.
 	for _, userArgs := range [][]string{
 		{"-o", "ExitOnForwardFailure=no", "dev@host"},
 		{"-o", "ExitOnForwardFailure yes", "dev@host"},
 		{"-oExitOnForwardFailure=no", "dev@host"},
+		{"dev@host", "-o", "ExitOnForwardFailure=no"},
 	} {
 		got := BuildSSHArgs(userArgs, "/s", 1234)
 		if countOccurrences(got, "ExitOnForwardFailure") > 1 {
 			t.Errorf("BuildSSHArgs(%q) = %q, want the user's setting not duplicated", userArgs, got)
 		}
+	}
+}
+
+func TestBuildSSHArgsIgnoresForwardFailureTextThatSetsNoOption(t *testing.T) {
+	// 字样出现在别处不等于用户设了这个选项 - 只有选项区里`-o`的关键字才算, ssh自己也不把
+	// 别处读作选项. 误判的代价是防护整个不加, 而`-R`被远端拒绝恰好是静默的.
+	for _, userArgs := range [][]string{
+		// ProxyCommand的值是另一条ssh的命令行, 里面的选项到不了本连接.
+		{"-o", "ProxyCommand=ssh -o ExitOnForwardFailure=yes jump", "dev@host"},
+		// 远端命令的参数由远端执行: 这里正是一个会撞上字样的例子.
+		{"dev@host", "grep -l ExitOnForwardFailure /etc/ssh/sshd_config"},
+		// 别的选项的取值: `-i`要的是文件名.
+		{"-i", "ExitOnForwardFailure", "dev@host"},
+		// `--option`是`-o`的GNU式拼写, ssh自己会拒掉它, 不可能生效.
+		{"--option", "ExitOnForwardFailure=yes", "dev@host"},
+		// 远端命令起点之后的`-o`是远端命令的参数.
+		{"dev@host", "mytool", "-o", "ExitOnForwardFailure=yes"},
+	} {
+		got := BuildSSHArgs(userArgs, "/s", 1234)
+		if !containsPair(got, "-o", "ExitOnForwardFailure=yes") {
+			t.Errorf("BuildSSHArgs(%q) = %q, want it to force ExitOnForwardFailure=yes", userArgs, got)
+		}
+	}
+
+	// ssh的读法也是这样: 补上的选项落在有效配置里, 连接不会在`-R`被拒后静默继续.
+	userArgs := []string{"-o", "ProxyCommand=ssh -o ExitOnForwardFailure=yes jump", "dev@host"}
+	config := sshEffectiveConfig(t, BuildSSHArgs(userArgs, "/s", 1234))
+	if got := oneValue(t, config, "exitonforwardfailure"); got != "yes" {
+		t.Errorf("exitonforwardfailure = %q, want yes: the text inside ProxyCommand is not this connection's option", got)
 	}
 }
 
@@ -71,9 +103,22 @@ func countOccurrences(args []string, needle string) int {
 	return n
 }
 
+// sshForwardSpec: BuildSSHArgs给出的`-R`取值; 位置不写死, 它前面还有压`ClearAllForwardings`的选项.
+func sshForwardSpec(t *testing.T, args []string) string {
+	t.Helper()
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "-R" {
+			return args[i+1]
+		}
+	}
+	t.Fatalf("BuildSSHArgs() = %q, want a -R forward", args)
+	return ""
+}
+
 func TestBuildSSHArgsWithNoExtraArgs(t *testing.T) {
 	got := BuildSSHArgs(nil, "/run/user/1000/gnupg/S.gpg-agent", 29173)
 	want := []string{
+		"-o", "ClearAllForwardings=no",
 		"-R", "/run/user/1000/gnupg/S.gpg-agent:127.0.0.1:29173",
 		"-o", "ExitOnForwardFailure=yes",
 	}
@@ -84,9 +129,8 @@ func TestBuildSSHArgsWithNoExtraArgs(t *testing.T) {
 
 func TestBuildSSHArgsAlwaysBindsLoopback(t *testing.T) {
 	// 转发目的地由本地ssh进程回拨, 必须是relay的loopback监听, 不能是别的.
-	got := BuildSSHArgs(nil, "/s", 1234)
-	if got[1] != "/s:127.0.0.1:1234" {
-		t.Errorf("forward spec = %q, want %q", got[1], "/s:127.0.0.1:1234")
+	if got := sshForwardSpec(t, BuildSSHArgs(nil, "/s", 1234)); got != "/s:127.0.0.1:1234" {
+		t.Errorf("forward spec = %q, want %q", got, "/s:127.0.0.1:1234")
 	}
 }
 
@@ -103,8 +147,43 @@ func TestBuildSSHArgsEscapesThePercentSign(t *testing.T) {
 	// 绑另一个; 不认识的记号 (如`%Q`) 让ssh直接拒绝启动. 字面百分号要写成`%%`.
 	got := BuildSSHArgs(nil, "/run/user/1000/gnupg%h/S.gpg-agent", 29173)
 	want := "/run/user/1000/gnupg%%h/S.gpg-agent:127.0.0.1:29173"
-	if got[1] != want {
-		t.Errorf("forward spec = %q, want %q", got[1], want)
+	if spec := sshForwardSpec(t, got); spec != want {
+		t.Errorf("forward spec = %q, want %q", spec, want)
+	}
+}
+
+func TestBuildSSHArgsKeepsItsForwardWhenForwardsAreCleared(t *testing.T) {
+	// 用户配置里的ClearAllForwardings yes不能清掉本次的-R; 本包的值排最前才压得住 (详见BuildSSHArgs).
+	tests := []struct {
+		name       string
+		configFile string
+		userArgs   []string
+	}{
+		{
+			name:       "the user's config file clears forwards",
+			configFile: "Host *\n  ClearAllForwardings yes\n",
+			userArgs:   []string{"-p", "45731", "user@192.0.2.10"},
+		},
+		{
+			name:     "the user's own arguments clear forwards",
+			userArgs: []string{"-o", "ClearAllForwardings=yes", "user@192.0.2.10"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			args := BuildSSHArgs(tt.userArgs, "/run/user/1000/gnupg/S.gpg-agent", 29173)
+			config := sshEffectiveConfigWith(t, tt.configFile, args)
+			forwards := config["remoteforward"]
+			if len(forwards) != 1 {
+				t.Fatalf("remoteforward = %q, want the session's one forward: a cleared forward leaves the remote socket unbound", forwards)
+			}
+			if listen, _, _ := strings.Cut(forwards[0], " "); listen != "/run/user/1000/gnupg/S.gpg-agent" {
+				t.Errorf("ssh would listen on %q, want the socket the probe checked", listen)
+			}
+			if got := oneValue(t, config, "clearallforwardings"); got != "no" {
+				t.Errorf("clearallforwardings = %q, want no: yes is what drops the -R", got)
+			}
+		})
 	}
 }
 
@@ -119,7 +198,7 @@ func TestRemoteSocketForwardSpecSurvivesRealSSHPercentExpansion(t *testing.T) {
 		t.Skipf("no ssh on PATH to ask what -R means: %v", err)
 	}
 	const path = "/run/user/1000/gnupg%h/S.gpg-agent"
-	spec := BuildSSHArgs(nil, path, 29173)[1]
+	spec := sshForwardSpec(t, BuildSSHArgs(nil, path, 29173))
 	// `-F /dev/null`把测试机自己的配置挡在答案之外.
 	out, err := exec.Command(sshBin, "-F", "/dev/null", "-G", "-R", spec, "example.invalid").Output()
 	if err != nil {
@@ -187,6 +266,7 @@ func TestSplitSSHArgsLeavesSSHFlagsAlone(t *testing.T) {
 			wantThrough: []string{"dev@host"},
 		},
 		{
+			// ssh把目的地之后的参数照样按选项读 (`ssh host -p 2222`合法), 故那里仍算选项区.
 			name:        "own flag after destination still consumed",
 			in:          []string{"dev@host", "--port", "1234", "-N"},
 			wantOwn:     []string{"--port", "1234"},
@@ -197,6 +277,76 @@ func TestSplitSSHArgsLeavesSSHFlagsAlone(t *testing.T) {
 			in:          []string{"--", "-N", "dev@host"},
 			wantOwn:     nil,
 			wantThrough: []string{"-N", "dev@host"},
+		},
+		{
+			name:        "-- also keeps own-looking flags out of this program's hands",
+			in:          []string{"--", "host", "--port", "1"},
+			wantOwn:     nil,
+			wantThrough: []string{"host", "--port", "1"},
+		},
+		{
+			// 命令起点之后的`--port`属于远端命令, 消费它等于改用户的命令.
+			name:        "own-looking flags in the remote command reach ssh",
+			in:          []string{"--socket-file", "/tmp/f.sock", "--skip-remote-check", "example.invalid", "mytool", "--port", "5555"},
+			wantOwn:     []string{"--socket-file", "/tmp/f.sock", "--skip-remote-check"},
+			wantThrough: []string{"example.invalid", "mytool", "--port", "5555"},
+		},
+		{
+			name:        "the remote command's own --socket-file reaches ssh",
+			in:          []string{"example.invalid", "mytool", "--socket-file", "/tmp/other.sock"},
+			wantOwn:     nil,
+			wantThrough: []string{"example.invalid", "mytool", "--socket-file", "/tmp/other.sock"},
+		},
+		{
+			// 目的地之后的选项区到远端命令起点为止: `cmd`起命令, 它前面的gaf选项仍归本程序.
+			name:        "own flags between destination and command are still consumed",
+			in:          []string{"dev@host", "--socket-file", "/x", "-p", "2222", "cmd"},
+			wantOwn:     []string{"--socket-file", "/x"},
+			wantThrough: []string{"dev@host", "-p", "2222", "cmd"},
+		},
+		{
+			// `-o`的取值不是目的地: 认错了, 它后面那个gaf选项就会漏到ssh那里.
+			name:        "an option's value is not the destination",
+			in:          []string{"-o", "ProxyCommand=ssh -o X=y jump", "host", "--port", "1234", "cmd"},
+			wantOwn:     []string{"--port", "1234"},
+			wantThrough: []string{"-o", "ProxyCommand=ssh -o X=y jump", "host", "cmd"},
+		},
+		{
+			name:        "the value of a separate option is not the command start",
+			in:          []string{"-B", "eth0", "host", "--port", "1", "cmd"},
+			wantOwn:     []string{"--port", "1"},
+			wantThrough: []string{"-B", "eth0", "host", "cmd"},
+		},
+		{
+			name:        "a value attached in a cluster is not the destination",
+			in:          []string{"-lp22", "host", "--port", "1"},
+			wantOwn:     []string{"--port", "1"},
+			wantThrough: []string{"-lp22", "host"},
+		},
+		{
+			// 目的地之后的第一个非选项参数起就是远端命令: `echo`与它后面的`-p 22`都是它的参数.
+			name:        "the command's own -p is not read as an ssh option",
+			in:          []string{"host", "echo", "-p", "22"},
+			wantOwn:     nil,
+			wantThrough: []string{"host", "echo", "-p", "22"},
+		},
+		{
+			name:        "own-looking flags after the command start reach ssh",
+			in:          []string{"host", "echo", "--port", "1"},
+			wantOwn:     nil,
+			wantThrough: []string{"host", "echo", "--port", "1"},
+		},
+		{
+			name:        "an attached own value is consumed even with a remote command",
+			in:          []string{"--socket-file=/x", "host", "--skip-remote-check", "cmd"},
+			wantOwn:     []string{"--socket-file=/x", "--skip-remote-check"},
+			wantThrough: []string{"host", "cmd"},
+		},
+		{
+			name:        "everything after -- goes to ssh even past the destination",
+			in:          []string{"host", "--", "--port", "1"},
+			wantOwn:     nil,
+			wantThrough: []string{"host", "--port", "1"},
 		},
 		{
 			name:        "no args",
