@@ -263,7 +263,8 @@ func runSSH(args []string, stdout, stderr io.Writer) error {
 	// 装晚了, 窗口里的信号会按默认动作结束本进程并留下relay和ssh; 交早了则会读到Start正在写的东西.
 	signals := forwardSignals()
 	defer signals.stop()
-	sessionErr := runSessionSSH(cmd, signals)
+	// 看门狗在会话中途发现端口上的relay已经不能验明为本会话的时, 从这里结束会话.
+	sessionErr := runSessionSSH(cmd, signals, keepAlive.fatal)
 
 	// 会话结束, 为它动作的这两样随之收摊, 而不是留给deferred调用.
 	// watchdog会为没人要的会话补起relay, 之后只有deferred shutdown能再杀掉它.
@@ -274,19 +275,41 @@ func runSSH(args []string, stdout, stderr io.Writer) error {
 	return sessionErr
 }
 
-// 跑会话的ssh命令, 把进程交给信号转发, 返回会话结果 (正常结束为nil, 否则ssh的错误).
-// 分启动和等待两步而不是`cmd.Run`, 是为了进程一存在就交给转发者: 让它自己读`Process`
-// 字段是在读`Start`正写的东西 (数据竞争), 还可能读早了丢掉窗口里的信号.
-func runSessionSSH(cmd *exec.Cmd, signals signalForwarder) error {
+// 跑会话的ssh命令, 把进程交给信号转发, 返回会话结果; `fatal`上到达的原因结束会话.
+// 分启动和等待两步而不是`cmd.Run`: 进程一存在就交给转发者, 否则读`Process`是读`Start`
+// 正写的东西 (数据竞争), 还可能丢掉窗口里的信号.
+func runSessionSSH(cmd *exec.Cmd, signals signalForwarder, fatal <-chan error) error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
 	signals.attach(cmd.Process)
 
-	err := cmd.Wait()
-	// ssh退0, 但它的后代仍占着exec为ssh建的stderr管道, Wait在WaitDelay后关掉
-	// 管道并以ErrWaitDelay代替状态; 退0的会话是正常结束的, 活过它的后代不是会话本身.
-	// 报成失败会给成功的会话打错误并让CLI非零退出; ErrWaitDelay只代替成功状态, 不掩盖真实失败.
+	// 会话自行结束与被要求结束都要等, 只会先到其一.
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+
+	select {
+	case err := <-done:
+		return sessionResult(err)
+	case ferr := <-fatal:
+		select {
+		case err := <-done:
+			// 会话自己已经结束: 它就是本次会话的结果.
+			return sessionResult(err)
+		default:
+		}
+		// ssh活着, 远端socket就还指着端口上那个relay; 杀了它, 转发才真的停.
+		// 被杀的退出状态不是会话的结果, 结束会话的原因才是.
+		_ = cmd.Process.Kill()
+		<-done
+		return ferr
+	}
+}
+
+// ssh退0, 但它的后代仍占着exec为ssh建的stderr管道, Wait在WaitDelay后关掉
+// 管道并以ErrWaitDelay代替状态; 退0的会话是正常结束的, 活过它的后代不是会话本身.
+// 报成失败会给成功的会话打错误并让CLI非零退出; ErrWaitDelay只代替成功状态, 不掩盖真实失败.
+func sessionResult(err error) error {
 	if errors.Is(err, exec.ErrWaitDelay) {
 		return nil
 	}
@@ -309,7 +332,7 @@ func validateSocketFile(path string) error {
 // idle原样传给relay: ssh传0 (relay无法感知会话结束), ensure用用户的`--idle`.
 func EnsureRelay(exePath, socketFile string, port int, idle time.Duration) (func(), error) {
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
-	reusable, err := relayForSocketFile(addr, socketFile)
+	reusable, err := waitRelayIdentity(addr, socketFile, relayIdentityWait)
 	if err != nil {
 		return nil, err
 	}
@@ -411,6 +434,10 @@ func relayRunning(addr string) bool {
 	return Probe(addr) && relaylock.Held(addr)
 }
 
+// 锁被持有而元数据还读不到, 是relay拿到锁与把元数据rename到位之间的窗口, 会自己过去:
+// 那是等一等的事 (详见waitRelayIdentity), 不是另一个agent的relay已经坐在端口的证据.
+var errRelayIdentityUnreadable = errors.New("relay identity is not readable")
+
 // 身份锁无人持有时不报错也不复用: 端口要么空闲要么被占, 起自己的relay是调用方的事.
 // 复用条件与子进程启动后的等待故意相同: 有应答不够, 它可能是别的调用为别的agent起的relay.
 func relayForSocketFile(addr, socketFile string) (bool, error) {
@@ -420,9 +447,8 @@ func relayForSocketFile(addr, socketFile string) (bool, error) {
 	info, ok := relaylock.ReadInfo(addr)
 	if !ok {
 		// 锁被持有但不可读: relay在, 但没说它转发到哪个agent, 复用它就是猜.
-		return false, fmt.Errorf(
-			"a relay is listening on %s but its identity lock carries no readable metadata; stop it before starting another",
-			addr)
+		return false, fmt.Errorf("%w: a relay is listening on %s; stop it before starting another",
+			errRelayIdentityUnreadable, addr)
 	}
 	if !sameSocketFile(info.SocketFile, socketFile) {
 		return false, fmt.Errorf(
@@ -432,11 +458,34 @@ func relayForSocketFile(addr, socketFile string) (bool, error) {
 	return true, nil
 }
 
+// 等relay把身份元数据写上: TryLock拿到锁后立刻写, 这个窗口在毫秒级.
+const (
+	relayIdentityWait         = 400 * time.Millisecond
+	relayIdentityPollInterval = 20 * time.Millisecond
+)
+
+// waitRelayIdentity: 等"锁已拿到而元数据还没rename到位"的窗口过去, 返回最后一次判定.
+// 只有"还读不到"值得等: 元数据一次rename写全, 其余结果不会自己变. 不等的话, 后到的
+// 调用会在付完远端预检后中止, 还劝用户去杀一个健康的relay.
+func waitRelayIdentity(addr, socketFile string, timeout time.Duration) (bool, error) {
+	deadline := time.Now().Add(timeout)
+	for {
+		reusable, err := relayForSocketFile(addr, socketFile)
+		if !errors.Is(err, errRelayIdentityUnreadable) {
+			return reusable, err
+		}
+		if !time.Now().Before(deadline) {
+			return reusable, err
+		}
+		time.Sleep(relayIdentityPollInterval)
+	}
+}
+
 // 看`socketFile`的relay现在是否已在`addr`上监听, 并短暂等待尚在抢占身份锁的那个.
 // 覆盖的竞态: 本次子进程抢端口失败, 但抢到的可能正是为这个socket文件服务的
 // relay, 那正是调用方想要的; 等待有上限, 通常到这里时它已认领完锁.
 func adoptIfAppeared(addr, socketFile string) bool {
-	deadline := time.Now().Add(400 * time.Millisecond)
+	deadline := time.Now().Add(relayIdentityWait)
 	for {
 		if reusable, _ := relayForSocketFile(addr, socketFile); reusable {
 			return true
@@ -444,7 +493,7 @@ func adoptIfAppeared(addr, socketFile string) bool {
 		if !time.Now().Before(deadline) {
 			return false
 		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(relayIdentityPollInterval)
 	}
 }
 
@@ -476,14 +525,17 @@ func (s *syncWriter) Write(p []byte) (int, error) {
 	return s.w.Write(p)
 }
 
-// ssh会话全程在远端发布着relay的端口, 监听者不能中途消失: 本次启动的relay
-// 已禁用idle, 而复用的那个可能来自带有限idle的`serve`或`ensure`, 到期退出会让
-// 远端socket指向空; 这里盯着端口, 一消失就补一个 (idle禁用).
+// ssh会话全程在远端发布着relay的端口, 监听者不能中途消失: 本次启动的relay已禁用idle,
+// 而复用的那个可能按自己的idle退出; 这里盯着端口, 一消失就补一个.
+// 端口上还得是本会话要的那个relay, 否则结束会话 (详见replaceRelayIfGone).
 type relayKeepAlive struct {
 	exe        string
 	socketFile string
 	port       int
 	warn       io.Writer
+
+	// 结束会话的致命原因, 首个胜出; 带缓冲, 看门狗从不阻塞在可能已没人收的原因上.
+	fatal chan error
 
 	mu sync.Mutex
 	// 本会话启动的relay的stop函数, 会话结束时必须停它; 用别人的relay时为nil.
@@ -501,7 +553,22 @@ func newRelayKeepAlive(exePath, socketFile string, port int, owned func(), warn 
 		port:       port,
 		warn:       warn,
 		owned:      owned,
+		fatal:      make(chan error, 1),
 		done:       make(chan struct{}),
+	}
+}
+
+// 结束会话, 报出首个致命原因. 会话已在收尾时什么都不发: 它该以自己的结果收场.
+func (k *relayKeepAlive) endSession(err error) {
+	select {
+	case <-k.done:
+		return
+	default:
+	}
+	select {
+	case k.fatal <- err:
+	default:
+		// 已有原因在途, 后到的只是同一处境的另一种说法.
 	}
 }
 
@@ -544,7 +611,15 @@ func (k *relayKeepAlive) replaceRelayIfGone() {
 	default:
 	}
 	addr := fmt.Sprintf("127.0.0.1:%d", k.port)
-	if relayRunning(addr) {
+	// 判据与所有接受relay的路径相同: 元数据必须说明它转发的是本会话的socket文件;
+	// 只认监听加锁, 端口被别的调用抢走时会静默转发到别的agent.
+	reusable, err := waitRelayIdentity(addr, k.socketFile, relayIdentityWait)
+	if err != nil {
+		k.endSession(relayNotOursError(addr, err))
+		return
+	}
+	if reusable {
+		// 端口上坐着的正是本会话要的relay (也可能是别的调用为同一个socket文件起的).
 		return
 	}
 	fmt.Fprintf(k.warn, "gpg-agent-forward: relay is no longer listening on %s, starting a replacement with the idle timeout disabled\n", addr)
@@ -568,6 +643,15 @@ func (k *relayKeepAlive) replaceRelayIfGone() {
 	k.mu.Lock()
 	k.owned = stop
 	k.mu.Unlock()
+}
+
+// 会话被结束的原因, 也是用户看到的报错; 端口上是谁由cause报出.
+func relayNotOursError(addr string, cause error) error {
+	return fmt.Errorf(
+		"the relay on %s cannot be confirmed as this session's own, so the session was ended:\n"+
+			"  %v\n"+
+			"  start this session with its own --port",
+		addr, cause)
 }
 
 // 只保留最近的字节: relay可能跑数小时后才死, 死因在后几行而不是开头.

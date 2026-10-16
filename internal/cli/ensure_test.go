@@ -395,8 +395,19 @@ func TestEnsureRelayDoesNotAdoptARelayForAnotherSocketFile(t *testing.T) {
 	// 桥接别的agent的relay会用错密钥签名, 而各项检查都报成功, 绝不能被收养.
 	port := startFakeRelay(t, relaylock.Info{SocketFile: "A"})
 
-	if _, err := EnsureRelay("unused", "B", port, 0); err == nil {
-		t.Error("EnsureRelay() error = nil, want a refusal to reuse a relay for a different socket file")
+	start := time.Now()
+	_, err := EnsureRelay("unused", "B", port, 0)
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatal("EnsureRelay() error = nil, want a refusal to reuse a relay for a different socket file")
+	}
+	if !strings.Contains(err.Error(), "A") {
+		t.Errorf("EnsureRelay() error = %v, want it to name the socket file that relay serves", err)
+	}
+	// 记下的身份不会自己改 (元数据一次rename写全): 这里要拒绝, 不是等它变成本调用要的.
+	if elapsed > relayIdentityWait/2 {
+		t.Errorf("EnsureRelay() refused after %v, want it to stop at a readable socket file it did not ask for", elapsed)
 	}
 }
 
@@ -648,6 +659,58 @@ func TestRunSSHKeepsARelayOnThePortForTheSession(t *testing.T) {
 	}
 }
 
+func TestRunSSHEndsTheSessionWhenTheRelayOnThePortIsNotItsOwn(t *testing.T) {
+	// 会话中途端口上的relay换成服务别的agent的 (本会话的relay死了, 别的调用接手了端口):
+	// 只认监听加锁的看门狗会当它健康, 而ssh仍把远端socket喂给它, 每次签名都静默来自错的
+	// agent. 会话必须被结束, 并把端口上是谁和为什么结束报给用户.
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in ssh is a shell script")
+	}
+	shortenRelayWatch(t)
+
+	marker := filepath.Join(t.TempDir(), "session-started")
+	fakeSSH(t, marker)
+
+	port, _ := startFakeRelayStoppable(t, relaylock.Info{SocketFile: "/tmp/sock"})
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	// 别的调用为别的agent写的元数据; 换掉它就等于换掉端口上relay的身份.
+	alien := relayMetadataBytes(t, "/tmp/other")
+
+	var out, errOut bytes.Buffer
+	done := make(chan error, 1)
+	go func() {
+		done <- Run([]string{
+			"ssh",
+			"--port", fmt.Sprint(port),
+			"--socket-file", "/tmp/sock",
+			"--remote-socket", "/run/user/1000/gnupg/S.gpg-agent",
+			"dev@host",
+		}, &out, &errOut)
+	}()
+
+	// 会话跑起来说明它已收养了这个relay: 此刻端口上坐的还是本会话要的relay.
+	waitUntil(t, func() bool { _, err := os.Stat(marker); return err == nil },
+		"the ssh session never started")
+	if err := os.WriteFile(relayMetadataPath(t, port), alien, 0o600); err != nil {
+		t.Fatalf("rewrite the relay metadata: %v", err)
+	}
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("Run(ssh) error = nil, want the session ended once its port served another agent")
+		}
+		if !strings.Contains(err.Error(), "/tmp/other") {
+			t.Errorf("Run(ssh) error = %v, want it to name the socket file the relay serves", err)
+		}
+		if !strings.Contains(err.Error(), addr) {
+			t.Errorf("Run(ssh) error = %v, want it to name the port", err)
+		}
+	case <-time.After(sessionEndDeadline):
+		t.Fatal("Run(ssh) kept the session running with a relay for another socket file on its port")
+	}
+}
+
 // 覆盖抢端口输给同一socket文件的relay: 预检看到端口空也不保证抢到, 赢家可能在本
 // 调用的孩子已退出后才占上; 孩子的退出不是失败, 赢家正是本调用要的relay.
 func TestEnsureRelayAdoptsARelayThatClaimsThePortLate(t *testing.T) {
@@ -718,4 +781,193 @@ func TestHelperProcessPortTaken(t *testing.T) {
 	}
 	fmt.Fprintln(os.Stderr, "relay: listen on 127.0.0.1: bind: address already in use")
 	os.Exit(1)
+}
+
+// relaylock不暴露锁与元数据文件的位置, 而测试要在锁被持有期间动元数据 (它记着relay的身份):
+// 按端口在锁目录里认出那把锁 - 锁名由监听地址压成, 含端口 - 元数据与锁同名, 只换后缀.
+func relayMetadataPath(t *testing.T, port int) string {
+	t.Helper()
+	suffix := fmt.Sprintf("_%d.lock", port)
+	var dirs []string
+	if dir := os.Getenv("XDG_RUNTIME_DIR"); dir != "" {
+		dirs = append(dirs, dir)
+	}
+	if base, err := os.UserCacheDir(); err == nil {
+		dirs = append(dirs, filepath.Join(base, "gpg-agent-forward"))
+	}
+	for _, dir := range dirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			name := e.Name()
+			if strings.HasPrefix(name, "gpg-agent-forward-") && strings.HasSuffix(name, suffix) {
+				return filepath.Join(dir, strings.TrimSuffix(name, ".lock")+".info")
+			}
+		}
+	}
+	t.Fatalf("no identity lock for port %d under %q: the metadata file cannot be located", port, dirs)
+	return ""
+}
+
+// 一份真relay写下的元数据字节: 内容不含地址, 谁写的都一样, 测试因此不必复写relaylock的格式.
+func relayMetadataBytes(t *testing.T, socketFile string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(relayMetadataPath(t, startFakeRelay(t, relaylock.Info{SocketFile: socketFile})))
+	if err != nil {
+		t.Fatalf("read the metadata of a relay for %q: %v", socketFile, err)
+	}
+	return data
+}
+
+// 把端口上relay的元数据暂时拿走, 回到"锁已拿到, 元数据还没rename到位"的那一刻 (正是
+// TryLock刚开始时的状态). 返回路径与它的真字节, 由测试决定何时放回.
+func hideRelayMetadata(t *testing.T, port int) (path string, data []byte) {
+	t.Helper()
+	path = relayMetadataPath(t, port)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read the relay metadata at %s: %v", path, err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatalf("remove the relay metadata at %s: %v", path, err)
+	}
+	return path, data
+}
+
+// 让元数据在稍后出现: 模拟先拿到锁的那个relay把元数据rename到位.
+func restoreRelayMetadataSoon(path string, data []byte) <-chan error {
+	restored := make(chan error, 1)
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		restored <- os.WriteFile(path, data, 0o600)
+	}()
+	return restored
+}
+
+func TestEnsureRelayWaitsForTheMetadataOfARelayThatIsStarting(t *testing.T) {
+	// 两个调用同时启动时, 先拿到锁的那个还在把元数据rename到位: 后到的调用必须等它,
+	// 不能把这段窗口当成致命错误 - 那会让它在付完整套远端预检后中止, 还劝用户去杀
+	// 一个健康的relay.
+	port := startFakeRelay(t, relaylock.Info{SocketFile: "/tmp/sock"})
+	path, data := hideRelayMetadata(t, port)
+	restored := restoreRelayMetadataSoon(path, data)
+
+	stop, err := EnsureRelay("unused", "/tmp/sock", port, 0)
+	if werr := <-restored; werr != nil {
+		t.Fatalf("restore the relay metadata: %v", werr)
+	}
+	if err != nil {
+		t.Fatalf("EnsureRelay() error = %v, want adoption once the metadata appears", err)
+	}
+	if stop != nil {
+		t.Error("EnsureRelay() stop != nil, want nil: the relay is not this call's to stop")
+	}
+}
+
+func TestEnsureRelayRefusesARelayWhoseMetadataNeverAppears(t *testing.T) {
+	// 锁被持有而元数据一直读不到: 那不是窗口, 是说不清它转发哪个agent的relay.
+	// 要在有界的等待后拒绝 - 无限等下去只是不给用户任何答案.
+	port := startFakeRelay(t, relaylock.Info{SocketFile: "/tmp/sock"})
+	hideRelayMetadata(t, port)
+
+	start := time.Now()
+	_, err := EnsureRelay("unused", "/tmp/sock", port, 0)
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatal("EnsureRelay() error = nil, want a refusal while the relay's identity cannot be read")
+	}
+	if !strings.Contains(err.Error(), "relay identity is not readable") {
+		t.Errorf("EnsureRelay() error = %v, want it to say the relay's identity cannot be read", err)
+	}
+	if elapsed < relayIdentityWait/2 {
+		t.Errorf("EnsureRelay() gave up after %v, want it to wait out the metadata window first", elapsed)
+	}
+	if elapsed > 5*time.Second {
+		t.Errorf("EnsureRelay() waited %v, want a bounded wait", elapsed)
+	}
+}
+
+func TestRelayKeepAliveEndsTheSessionWhenThePortServesAnotherSocketFile(t *testing.T) {
+	// 本会话的relay死了, 另一个调用为别的socket文件抢下了端口: 那里有应答且有人持锁,
+	// 只认这两样的看门狗会当作健康 - 而ssh仍把远端socket喂给它, 每次签名都来自错的agent.
+	var started [][]string
+	helperStarterRecording(t, nil, &started)
+
+	port := startFakeRelay(t, relaylock.Info{SocketFile: "/tmp/other"})
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+
+	keepAlive := newRelayKeepAlive("unused", "/tmp/sock", port, nil, io.Discard)
+	start := time.Now()
+	keepAlive.replaceRelayIfGone()
+	elapsed := time.Since(start)
+
+	select {
+	case err := <-keepAlive.fatal:
+		if !strings.Contains(err.Error(), "/tmp/other") {
+			t.Errorf("the fatal error = %v, want it to name the socket file the relay serves", err)
+		}
+		if !strings.Contains(err.Error(), addr) {
+			t.Errorf("the fatal error = %v, want it to name the port", err)
+		}
+	default:
+		t.Fatal("the watchdog accepted a relay for another socket file instead of ending the session")
+	}
+	// 记下的身份不会自己改成本会话的: 这里不等待, 也不另起relay去抢一个已被占的端口.
+	if elapsed > relayIdentityWait/2 {
+		t.Errorf("the watchdog waited %v before ending the session, want an immediate refusal", elapsed)
+	}
+	if len(started) != 0 {
+		t.Errorf("relay starts = %d, want none: the port is held by another invocation's relay", len(started))
+	}
+}
+
+func TestRelayKeepAliveEndsTheSessionWhenTheIdentityCannotBeRead(t *testing.T) {
+	// 锁被持有而元数据读不到, 且一直不出现: 端口上的relay说不清它转发哪个agent,
+	// 会话不能把远端socket继续指向它.
+	port := startFakeRelay(t, relaylock.Info{SocketFile: "/tmp/sock"})
+	hideRelayMetadata(t, port)
+
+	keepAlive := newRelayKeepAlive("unused", "/tmp/sock", port, nil, io.Discard)
+	keepAlive.replaceRelayIfGone()
+
+	select {
+	case err := <-keepAlive.fatal:
+		if !strings.Contains(err.Error(), "relay identity is not readable") {
+			t.Errorf("the fatal error = %v, want it to say the relay's identity cannot be read", err)
+		}
+	default:
+		t.Fatal("the watchdog accepted a relay whose identity cannot be read")
+	}
+}
+
+func TestRelayKeepAliveAcceptsAnIdentityThatAppearsWithinTheWindow(t *testing.T) {
+	// 另一个relay刚拿到锁, 元数据还没写上: 那是会自己过去的窗口, 不是身份问题.
+	// 看门狗要等它, 既不结束会话也不另起relay.
+	var started [][]string
+	helperStarterRecording(t, nil, &started)
+
+	port := startFakeRelay(t, relaylock.Info{SocketFile: "/tmp/sock"})
+	path, data := hideRelayMetadata(t, port)
+	restored := restoreRelayMetadataSoon(path, data)
+
+	keepAlive := newRelayKeepAlive("unused", "/tmp/sock", port, nil, io.Discard)
+	keepAlive.replaceRelayIfGone()
+	if werr := <-restored; werr != nil {
+		t.Fatalf("restore the relay metadata: %v", werr)
+	}
+
+	select {
+	case err := <-keepAlive.fatal:
+		t.Fatalf("the watchdog ended the session during the metadata window: %v", err)
+	default:
+	}
+	if len(started) != 0 {
+		t.Errorf("relay starts = %d, want none: the port already serves the socket file this session wants", len(started))
+	}
+	if reusable, err := relayForSocketFile(fmt.Sprintf("127.0.0.1:%d", port), "/tmp/sock"); !reusable || err != nil {
+		t.Errorf("relayForSocketFile() = %v, %v once the window passed, want the relay accepted", reusable, err)
+	}
 }

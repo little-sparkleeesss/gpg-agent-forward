@@ -191,6 +191,9 @@ gpg-agent-forward doctor
 先跑 `gpg-agent-forward doctor`。另外两个常见的拦路虎：
 
 - 端口上已经有一个为别的 socket 文件服务的中继：报错会写明是哪个文件，先结束那个进程再起
+- 会话中途报 `the relay on ... cannot be confirmed as this session's own`：端口上的中继已经不是本
+  会话的（本会话的中继死了，别的调用为别的 socket 文件占了端口），会话被主动结束，免得 gpg 静默
+  跟随错误的 agent；按报错里的两步处置（结束那个中继，或换 `--port` 重开会话）
 - 远端路径被远端自己的 agent 占着：报错里带着停 agent 的两条命令
 
 ## 许可证
