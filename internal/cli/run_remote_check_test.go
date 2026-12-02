@@ -267,7 +267,7 @@ func TestRunSSHAnnouncesTheDiscoveryConnectionBeforeItRuns(t *testing.T) {
 		}
 		return diagnostics.Write(p)
 	})
-	err := runSSHCommandLine(t, port, w)
+	err := runSSHCommandLine(t, port, w, "--ephemeral=false")
 
 	if err != nil {
 		t.Fatalf("Run(ssh) error = %v, want the session to run; diagnostics: %q", err, diagnostics.String())

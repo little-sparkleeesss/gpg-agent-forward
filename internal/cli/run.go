@@ -52,7 +52,7 @@ func printUsage(w io.Writer) {
 
 Usage:
   gpg-agent-forward serve  [options]      run the relay (started on demand, exits when idle)
-  gpg-agent-forward ssh    [ssh args...]  run ssh with the agent forwarding enabled
+  gpg-agent-forward ssh    [ssh args...]  run ssh with a session-scoped agent socket
   gpg-agent-forward ensure [options]      start the relay only if it is not already running
   gpg-agent-forward doctor [options]      check the agent socket and the peer check
 
@@ -64,14 +64,15 @@ Common options:
   --idle DURATION      serve/ensure: exit after this long with no connection
                        (default 15m; 0 disables)
                        ssh accepts this option and ignores it: a relay used by
-                       an ssh session is always started with the idle timeout
-                       disabled, and its lifetime is tied to the session
-  --remote-socket PATH ssh only: socket path to create on the remote host
-                       (default: whatever gpgconf --list-dirs agent-socket reports)
-  --skip-remote-check  ssh only: start the session even when the check could
-                       not reach a verdict: the host could not be asked about
-                       that path, or the fallback cannot tell a leftover from
-                       a refusal
+                       an ssh session always has its idle timeout disabled,
+                       and its lifetime is tied to the session
+  --remote-socket PATH ssh only: create this shared socket path on the remote
+                       host instead of a session-only one (implies
+                       --ephemeral=false)
+  --ephemeral[=false]  ssh only: use a per-session gpg home and socket on the
+                       remote host (default); =false uses the host's own agent socket
+  --skip-remote-check  ssh only, shared socket only: start the session even
+                       when the check could not reach a verdict
 
 The relay exposes the agent's *extra* socket, which GnuPG documents for
 exactly this remote-forwarding case. It permits signing and decryption, and
@@ -79,36 +80,11 @@ refuses key import, export, deletion and generation, passphrase presetting,
 and trust or event queries. Passphrase prompts and any card touch confirmation
 still appear on the Windows desktop, so a PIN never crosses the SSH link.
 
-A socket that nothing is listening on at the remote path is a leftover from a
-finished session, and it blocks the next one. gpg-agent-forward removes it before the
-session starts, so a finished session does not have to be cleaned up by hand.
-
-What it asks before removing anything is the remote host itself, not its socket
-tables, and it asks in the host's own user context first: a short script runs
-there with python3, python or perl, whichever the host has, and connects to the
-path. A connection that is refused is a leftover, and it is removed - the
-removal itself re-checks that, in the same remote command, before it acts; a
-path that is already gone is free; a connection the host accepts, whether it
-then stays silent, greets, or closes, is a listener, and the session stops: the
-path belongs to that host's own agent, and forwarding onto it would make gpg
-follow the wrong agent. Asking as the user is deliberate - that is how gpg on
-that host reaches the path, so its answer is the one that matters, and it keeps
-working where the host's sshd may not connect to a socket it bound itself
-(Fedora's SELinux policy forbids sshd_session_t from connecting to
-sshd_session_t sockets). Only a host with no interpreter falls back to having
-its sshd connect to the path, with a control connection of the check's own to
-prove that such connections can be made at all. That fallback never removes
-anything: for the sshd's own domain a refused connect and a connect it is not
-allowed to make read the same, so a path it finds closed stops the session
-unless --skip-remote-check says otherwise.
-
-The path is never removed when it cannot be written, when it is not a socket, or
-when the host cannot be asked or cannot answer - those all stop the session, and
-each error carries the way to deal with it. --skip-remote-check is how a session
-starts anyway when the check could not be made; it is no answer to a path your
-user there cannot write, where a refused connect and a socket nothing is
-listening on read the same, and the point is to stop rather than guess. Do not
-clear such a path by hand: something may be listening on it.
+By default each session gets its own gpg home and agent socket on the remote
+host. --ephemeral=false or --remote-socket PATH uses one shared path instead,
+after checking what is there first: a refused connection is a leftover and
+is removed after a re-check; anything that accepts is a listener and stops
+the session. See README.md for details.
 `)
 }
 
@@ -185,9 +161,11 @@ func runSSH(args []string, stdout, stderr io.Writer) error {
 	socketFile := fs.String("socket-file", defaultSocketFile(), "Windows gpg-agent socket file")
 	port := fs.Int("port", DefaultRelayPort, "loopback port for ssh to dial")
 	remoteSocket := fs.String("remote-socket", "",
-		"socket path to create on the remote host (default: ask the remote for `gpgconf --list-dirs agent-socket`)")
+		"shared socket path to create on the remote host (implies --ephemeral=false)")
+	ephemeral := fs.Bool("ephemeral", true,
+		"prepare a session-only gpg home and socket on the remote host (default); set --ephemeral=false to use the host's own agent socket")
 	skipRemoteCheck := fs.Bool("skip-remote-check", false,
-		"start the session even when the remote host could not be checked for a live socket at that path")
+		"shared socket only: start the session even when the check could not reach a verdict")
 	// idle选项被接受但忽略: ssh会话用的relay总是禁用idle, 因为relay无法感知
 	// 会话结束; 这里必须消费掉它, 否则会透传给ssh而被它拒绝, 会话根本起不来.
 	fs.Duration("idle", 0,
@@ -202,37 +180,17 @@ func runSSH(args []string, stdout, stderr io.Writer) error {
 		return errors.New("ssh: no destination given (use: gpg-agent-forward ssh [ssh args] host)")
 	}
 
-	// 远端agent socket路径要问不要猜: 取决于远端uid和非默认homedir, 猜错让gpg用远端密钥签名却像是成功.
-	// 本命令多开的两条连接都在跑之前往stderr打一行: ssh的主机密钥确认与口令提示写到/dev/tty.
-	// 提示不落在被捕获的流里, 出现时没有别的迹象说明是谁在问.
-	// 这些写未加锁, 只在这里安全: watchdog要到relay才起, 信号转发更晚.
-	if *remoteSocket == "" {
-		fmt.Fprintf(stderr, "gpg-agent-forward: asking the remote host where its agent socket is (ssh may prompt; the check gives up after %s)\n", sshQueryTimeout)
-		discovered, err := DiscoverRemoteSocket(sshArgs, runSSHQuery)
-		if err != nil {
-			return err
-		}
-		*remoteSocket = discovered
+	// 默认每个会话在远端有自己的GNUPGHOME与agent socket: 新会话不碰旧会话的socket,
+	// 也就不需要判断旧会话是不是失联, 更不会静默接管它.
+	var remoteSocketPath string
+	var err error
+	if *ephemeral && *remoteSocket == "" {
+		sshArgs, remoteSocketPath, err = prepareEphemeralSession(sshArgs, *skipRemoteCheck, stderr)
+	} else {
+		remoteSocketPath, err = prepareSharedSocket(sshArgs, *remoteSocket, *skipRemoteCheck, stderr)
 	}
-	if err := ValidateRemoteSocket(*remoteSocket); err != nil {
-		return err
-	}
-
-	// 拒绝覆盖远端主机自己的agent socket: 否则首次连接会顺带启动那个agent, gpg会静默用远端密钥签名.
-	// 无人监听的socket是残留, 挡着bind又没服务, 删掉会话才能起; 删除只由远端用户域的"连接被拒"
-	// 授权, 且删除命令同一趟里重验 (详见`remoteSocketReclaim`). 判据是远端主机本身, 不在本端猜.
-	// 问不到或答不了就拒绝, 不检查正像sshd那样覆盖活动agent socket; `--skip-remote-check`明知风险放行.
-	fmt.Fprintf(stderr, "gpg-agent-forward: checking what is at %s on the remote host (ssh may prompt; the check gives up after %s)\n", *remoteSocket, sshQueryTimeout)
-	remoteState, err := CheckRemoteSocketFree(sshArgs, *remoteSocket, runSSHCommand)
 	if err != nil {
-		// 该flag只覆盖没能做成的检查: 已经给出结论的状态, flag说什么都拒绝.
-		if !(*skipRemoteCheck && remoteState.maySkipRemoteCheck()) {
-			return err
-		}
-		// 检查没能定论的东西正是用户判断要不要继续所需的, 所以打印出来而不是被flag吞掉.
-		fmt.Fprintf(stderr, "gpg-agent-forward: --skip-remote-check: starting without a verdict:\n  %v\n", err)
-	} else if remoteState == socketReclaimed {
-		fmt.Fprintf(stderr, "gpg-agent-forward: removed a leftover socket nothing was listening on at %s on the remote host\n", *remoteSocket)
+		return err
 	}
 
 	// 从这里起的诊断 (下面这行, ssh的stderr, watchdog) 都走同一把锁,
@@ -250,20 +208,20 @@ func runSSH(args []string, stdout, stderr io.Writer) error {
 	keepAlive.start()
 	defer keepAlive.shutdown()
 
-	cmd := exec.Command("ssh", BuildSSHArgs(sshArgs, *remoteSocket, *port)...)
+	cmd := exec.Command("ssh", BuildSSHArgs(sshArgs, remoteSocketPath, *port)...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, stdout, errOut
 	// ssh消失后限制等其输出管道的时间: 否则持有管道的ssh后代 (ProxyCommand,
 	// wrapper, sshd fork的守护进程) 会决定会话何时结束, 收尾得等它.
 	// 值与一次性远端命令相同 (详见sshWaitDelay), 代价也一样: 超出该时间的后代输出会丢.
 	cmd.WaitDelay = sshWaitDelay
-	fmt.Fprintf(errOut, "gpg-agent-forward: remote socket %s -> 127.0.0.1:%d\n", *remoteSocket, *port)
+	fmt.Fprintf(errOut, "gpg-agent-forward: remote socket %s -> 127.0.0.1:%d\n", remoteSocketPath, *port)
 
 	// 把终止信号转发给ssh, 否则信号下deferred keepAlive.shutdown不执行, relay会残留.
 	// handler先于ssh启动装好, 进程一存在就交给它 (详见signalForwarder).
 	// 装晚了, 窗口里的信号会按默认动作结束本进程并留下relay和ssh; 交早了则会读到Start正在写的东西.
 	signals := forwardSignals()
 	defer signals.stop()
-	// 看门狗在会话中途发现端口上的relay已经不能验明为本会话的时, 从这里结束会话.
+	// 看门狗发现端口上的relay已不属于本会话时, 从这里结束会话.
 	sessionErr := runSessionSSH(cmd, signals, keepAlive.fatal)
 
 	// 会话结束, 为它动作的这两样随之收摊, 而不是留给deferred调用.
@@ -273,6 +231,39 @@ func runSSH(args []string, stdout, stderr io.Writer) error {
 	keepAlive.shutdown()
 
 	return sessionErr
+}
+
+// prepareSharedSocket: 共享模式: 确定远端socket路径并预检.
+func prepareSharedSocket(sshArgs []string, remoteSocket string, skipRemoteCheck bool, stderr io.Writer) (string, error) {
+	// 远端agent socket路径要问不要猜: 取决于远端uid和非默认homedir, 猜错让gpg用远端密钥签名却像是成功.
+	// 这两条连接的提示写到/dev/tty, 所以这里先打一行说明是谁在问; 写发生在watchdog之前, 未加锁安全.
+	if remoteSocket == "" {
+		fmt.Fprintf(stderr, "gpg-agent-forward: asking the remote host where its agent socket is (ssh may prompt; the check gives up after %s)\n", sshQueryTimeout)
+		discovered, err := DiscoverRemoteSocket(sshArgs, runSSHQuery)
+		if err != nil {
+			return "", err
+		}
+		remoteSocket = discovered
+	}
+	if err := ValidateRemoteSocket(remoteSocket); err != nil {
+		return "", err
+	}
+
+	// 拒绝覆盖主机自己的agent socket: 否则首次连接会顺带启动那个agent, gpg会静默用远端密钥签名.
+	// 无人监听的socket是残留; 删除只由用户域的"连接被拒"授权, 且同一趟里重验 (详见`remoteSocketReclaim`).
+	fmt.Fprintf(stderr, "gpg-agent-forward: checking what is at %s on the remote host (ssh may prompt; the check gives up after %s)\n", remoteSocket, sshQueryTimeout)
+	remoteState, err := CheckRemoteSocketFree(sshArgs, remoteSocket, runSSHCommand)
+	if err != nil {
+		// 该flag只覆盖没能做成的检查: 已经给出结论的状态, flag说什么都拒绝.
+		if !(skipRemoteCheck && remoteState.maySkipRemoteCheck()) {
+			return "", err
+		}
+		// 检查没能定论的东西正是用户判断要不要继续所需的, 所以打印出来而不是被flag吞掉.
+		fmt.Fprintf(stderr, "gpg-agent-forward: --skip-remote-check: starting without a verdict:\n  %v\n", err)
+	} else if remoteState == socketReclaimed {
+		fmt.Fprintf(stderr, "gpg-agent-forward: removed a leftover socket nothing was listening on at %s on the remote host\n", remoteSocket)
+	}
+	return remoteSocket, nil
 }
 
 // 跑会话的ssh命令, 把进程交给信号转发, 返回会话结果; `fatal`上到达的原因结束会话.

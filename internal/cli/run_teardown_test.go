@@ -114,11 +114,12 @@ func runSSHAgainstStandIn(t *testing.T, port int, extra ...string) (error, strin
 }
 
 // `runSSHAgainstStandIn`不传`--remote-socket`的版本:
-// run要问替身agent socket在哪, 这就是discovery连接.
+// run要问替身agent socket在哪, 这就是discovery连接; 用共享模式才走这条.
 func runSSHDiscoveringAgainstStandIn(t *testing.T, port int, extra ...string) (error, string) {
 	t.Helper()
 	var errOut bytes.Buffer
-	err := runSSHCommandLine(t, port, &errOut, extra...)
+	own := append([]string{"--ephemeral=false"}, extra...)
+	err := runSSHCommandLine(t, port, &errOut, own...)
 	return err, errOut.String()
 }
 

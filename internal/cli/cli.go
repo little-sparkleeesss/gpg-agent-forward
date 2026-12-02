@@ -38,8 +38,8 @@ const exitOnForwardFailureKey = "exitonforwardfailure"
 // 用户已显式设置它时沿用它, 不追加; 只看`-o`真设的选项: 目的主机, `ProxyCommand`的值,
 // 远端命令里的字样都不是它, ssh自己也不把这些地方读作选项.
 func userSetForwardFailure(userArgs []string) bool {
-	_, _, optionKeys := scanSSHUserArgs(userArgs)
-	for _, key := range optionKeys {
+	scan := scanSSHUserArgs(userArgs)
+	for _, key := range scan.optionKeys {
 		if key == exitOnForwardFailureKey {
 			return true
 		}
@@ -64,29 +64,41 @@ var sshOwnFlags = map[string]bool{
 var sshOwnBoolFlags = map[string]bool{
 	"-skip-remote-check":  true,
 	"--skip-remote-check": true,
+	"-ephemeral":          true,
+	"--ephemeral":         true,
 }
 
-// ssh自带`-N`, `-p`, `-i`, `-o`, 交给通用flag解析器会被拒; 这里只消费自己认识的选项,
-// 其余原样透传并保持顺序; `--`结束gpg-agent-forward的解析.
-// 消费只在ssh眼里的选项区里进行, 边界详见`scanSSHUserArgs`: 目的地之后ssh仍会重排选项,
-// 但远端命令起点之后的一切都是远端命令的参数, 在那里消费会剥掉用户命令自己的参数.
+// ssh自带`-N`, `-p`, `-i`, `-o`, 交给通用flag解析器会被拒; 这里只消费自己的选项, 其余原样透传.
+// 消费边界详见`scanSSHUserArgs`.
 func SplitSSHArgs(args []string) (own, through []string) {
-	own, through, _ = scanSSHUserArgs(args)
-	return own, through
+	scan := scanSSHUserArgs(args)
+	return scan.own, scan.through
+}
+
+// sshArgScan: 一遍扫描的结果. `commandStart`是远端命令在args里的起点, 没有时为len(args);
+// `letters`是选项区里出现过的单字母选项, 供调用方判断模式.
+type sshArgScan struct {
+	own          []string
+	through      []string
+	optionKeys   []string
+	letters      map[byte]bool
+	commandStart int
+	doubleDash   bool
+	haveDest     bool
 }
 
 // scanSSHUserArgs: 按ssh自己的语法扫一遍`ssh`子命令的参数, 分成own与through, 并取回
-// 选项区里每个`-o`设置的关键字 (小写, 用`sshOptionKey`读).
-// 选项区一直延伸到远端命令起点: 第一个非选项参数是目标主机, 之后ssh仍会重排选项
-// (`ssh host -p 2222`合法), 那里的gaf选项照旧归own; 但目的地之后第一个非选项参数起
-// 就是远端命令, 其后的一切原样进through, 长得像选项也不再解析: ssh自己也不会把它当选项.
-func scanSSHUserArgs(args []string) (own, through, optionKeys []string) {
-	haveDest := false
+// 选项区里每个`-o`设置的关键字 (小写) 与出现过的选项字母.
+// 选项区到远端命令起点为止: 第一个非选项参数是目标主机 (`ssh host -p 2222`合法),
+// 下一个非选项参数起就是远端命令, 其后的一切原样进through.
+func scanSSHUserArgs(args []string) sshArgScan {
+	scan := sshArgScan{commandStart: len(args), letters: make(map[byte]bool)}
 	for i := 0; i < len(args); {
 		a := args[i]
 		if a == "--" {
-			through = append(through, args[i+1:]...)
-			return own, through, optionKeys
+			scan.doubleDash = true
+			scan.through = append(scan.through, args[i+1:]...)
+			return scan
 		}
 		name := a
 		hasValue := false
@@ -94,48 +106,56 @@ func scanSSHUserArgs(args []string) (own, through, optionKeys []string) {
 			name, hasValue = a[:eq], true
 		}
 		if sshOwnFlags[name] {
-			own = append(own, a)
+			scan.own = append(scan.own, a)
 			if !hasValue && i+1 < len(args) {
 				i++
-				own = append(own, args[i])
+				scan.own = append(scan.own, args[i])
 			}
 			i++
 			continue
 		}
 		if sshOwnBoolFlags[name] {
-			own = append(own, a)
+			scan.own = append(scan.own, a)
 			i++
 			continue
 		}
-		// ssh眼里的非选项 (空串与`-`同, 详见`ParseSSHArgs`): 第一个是目标主机, 目的地之后
-		// 的下一个就是远端命令起点, 它和它后面的一切都只原样交给ssh.
+		// ssh眼里的非选项 (空串与`-`同, 详见`ParseSSHArgs`): 第一个是目标主机,
+		// 之后再出现非选项就是远端命令起点.
 		if a == "" || a == "-" || a[0] != '-' {
-			if haveDest {
-				through = append(through, args[i:]...)
-				return own, through, optionKeys
+			if scan.haveDest {
+				scan.commandStart = i
+				scan.through = append(scan.through, args[i:]...)
+				return scan
 			}
-			haveDest = true
-			through = append(through, a)
+			scan.haveDest = true
+			scan.through = append(scan.through, a)
 			i++
 			continue
+		}
+		// 长拼写不是单字母簇; `--option`的取值由`sshOptionSpan`跳过.
+		if !strings.HasPrefix(a, "--") {
+			for j := 0; j < len(a)-1; j++ {
+				c := a[1+j]
+				scan.letters[c] = true
+				if sshFlagTakesValue[c] {
+					break
+				}
+			}
 		}
 		// 值型选项连它的取值一起交出去: 漏掉取值, 那个值会被当成目标主机或命令起点.
 		span, key := sshOptionSpan(args, i)
 		if key != "" {
-			optionKeys = append(optionKeys, key)
+			scan.optionKeys = append(scan.optionKeys, key)
 		}
-		through = append(through, args[i:i+span]...)
+		scan.through = append(scan.through, args[i:i+span]...)
 		i += span
 	}
-	return own, through, optionKeys
+	return scan
 }
 
-// sshOptionSpan: args[i] (以`-`开头) 按ssh的读法是一个选项时, 返回它连同取值占的参数个数
-// (附着形1个, 分离形2个; 不会越过向量末尾) 和它用`-o`设置的关键字 (小写); 取值字母与簇写
-// 读法同`ParseSSHArgs`, 选项表是`sshFlagTakesValue`.
-// 取值要整个跳过: 漏掉它, 那个值会被当成目标主机或远端命令起点, 后面的gaf选项就不再被消费.
-// `--option`是`-o`的GNU式拼写 (ssh自己会拒掉它); 它的值同样跳过, 免得被读成目标主机,
-// 但它不算设置了关键字, 那个拼写到不了ssh.
+// sshOptionSpan: 按ssh的读法返回args[i]连同取值占的参数个数 (附着形1, 分离形2; 不越过末尾),
+// 以及它用`-o`设置的关键字 (小写). 取值要整个跳过, 否则会被当成目标主机或命令起点;
+// `--option`是ssh不认的GNU拼写, 同样跳过, 但不算设置了关键字.
 func sshOptionSpan(args []string, i int) (span int, optionKey string) {
 	a := args[i]
 	if a == "--option" || strings.HasPrefix(a, "--option=") {
@@ -188,12 +208,9 @@ func ValidatePort(port int) error {
 	return nil
 }
 
-// 拒绝ssh会读错的远端socket路径, 也拒绝过不了远端登录shell的路径: 冒号会在路径经过的
-// `-L`/`-R`里被解析成地址分隔符, 超长则越过两端都强制的`sun_path`上限(含终止符108
-// 字节, 可用107). 控制字符同理: `remoteSocketForm`的单行远端命令遇换行会散成多行,
-// `csh`/`tcsh`拒绝跨行的引号词而什么都不跑, 调用方只能读成问不到主机; 其余C0控制符
-// 与DEL一并拒绝, 详见`remoteSocketForm`; 空格和单引号合法, 本检查先于任何命令构造;
-// 百分号同理, 由`percentEscape`转义而不是在这里拒绝.
+// 拒绝ssh会读错的远端socket路径: 冒号会被`-L`/`-R`当成地址分隔符, 超过107字节越过`sun_path`.
+// 控制字符会让单行远端命令散成多行 (csh/tcsh拒绝跨行引号词); 空格与单引号合法,
+// `%`由`percentEscape`转义.
 func ValidateRemoteSocket(p string) error {
 	if p == "" {
 		return fmt.Errorf("remote socket path is empty")
