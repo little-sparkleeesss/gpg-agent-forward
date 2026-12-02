@@ -65,6 +65,8 @@ CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" \
 
 测试在任何平台都能跑：`go test ./...`（要用到 `ssh`、`unshare` 之类条件的用例，缺条件时跳过）。
 
+提交前检查用 pre-commit：`pre-commit install` 装好钩子后，每次提交会自动跑 `.pre-commit-config.yaml` 里的检查；想先全量跑一遍用 `pre-commit run --all-files`。
+
 ## 用法
 
 ### `ssh`
