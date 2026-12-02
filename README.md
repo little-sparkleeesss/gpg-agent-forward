@@ -56,7 +56,7 @@ echo no-autostart >> ~/.gnupg/gpg.conf
 
 ## 构建
 
-需要 Go 1.26 及以上（见 `go.mod`），唯一的第三方依赖是 `golang.org/x/sys`。
+需要 Go 1.27 及以上（见 `go.mod`），唯一的第三方依赖是 `golang.org/x/sys`。
 
 ```
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" \
