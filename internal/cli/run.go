@@ -319,6 +319,8 @@ func validateSocketFile(path string) error {
 }
 
 // 接受条件: 身份锁被持有且元数据记的正是本次要的socket文件 (详见relayForSocketFile).
+// 端口有应答而没人持锁时先等relay启动的窗口; 窗口过后仍如此就报错, 不去抢一个说不清
+// 属于谁的端口 (那是对外应答的监听者, 不是本工具的中继).
 // stop为nil即复用relay, 不归本次停; 同socket文件就复用, 有限idle由watchdog补 (详见relayKeepAlive).
 // idle原样传给relay: ssh传0 (relay无法感知会话结束), ensure用用户的`--idle`.
 func EnsureRelay(exePath, socketFile string, port int, idle time.Duration) (func(), error) {
@@ -429,11 +431,21 @@ func relayRunning(addr string) bool {
 // 那是等一等的事 (详见waitRelayIdentity), 不是另一个agent的relay已经坐在端口的证据.
 var errRelayIdentityUnreadable = errors.New("relay identity is not readable")
 
-// 身份锁无人持有时不报错也不复用: 端口要么空闲要么被占, 起自己的relay是调用方的事.
+// 端口有应答而身份锁没人持有: 可能是relay的Listen→TryLock窗口, 也可能是占着端口的外来进程.
+// 前者会自己过去, 所以只在有界窗口里等; 窗口过后仍如此, 监听者就不能验明为本工具的relay,
+// 会话不能再把远端socket喂给它 (详见waitRelayIdentity与replaceRelayIfGone).
+var errRelayIdentityMissing = errors.New("a process is listening without the relay identity lock")
+
+// 端口空闲时不报错也不复用: 起自己的relay是调用方的事.
+// 端口有应答而锁没人持有时报errRelayIdentityMissing: 可能是relay的启动窗口, 由调用方
+// 等过它 (详见waitRelayIdentity); 等不过去, 那就是不能当成relay的外来监听者.
 // 复用条件与子进程启动后的等待故意相同: 有应答不够, 它可能是别的调用为别的agent起的relay.
 func relayForSocketFile(addr, socketFile string) (bool, error) {
-	if !relayRunning(addr) {
+	if !Probe(addr) {
 		return false, nil
+	}
+	if !relaylock.Held(addr) {
+		return false, fmt.Errorf("%w on %s; stop it before starting another", errRelayIdentityMissing, addr)
 	}
 	info, ok := relaylock.ReadInfo(addr)
 	if !ok {
@@ -455,14 +467,14 @@ const (
 	relayIdentityPollInterval = 20 * time.Millisecond
 )
 
-// waitRelayIdentity: 等"锁已拿到而元数据还没rename到位"的窗口过去, 返回最后一次判定.
-// 只有"还读不到"值得等: 元数据一次rename写全, 其余结果不会自己变. 不等的话, 后到的
-// 调用会在付完远端预检后中止, 还劝用户去杀一个健康的relay.
+// waitRelayIdentity: 等两个会自己过去的身份窗口, 返回最后一次判定. "监听者没持锁"是relay的
+// Listen→TryLock窗口, "锁在而元数据没rename到位"是TryLock自己的窗口; 元数据可读且是别人的
+// relay不会自己变. 等到上限仍分不清, 监听者就不能验明, 调用方按失败处理.
 func waitRelayIdentity(addr, socketFile string, timeout time.Duration) (bool, error) {
 	deadline := time.Now().Add(timeout)
 	for {
 		reusable, err := relayForSocketFile(addr, socketFile)
-		if !errors.Is(err, errRelayIdentityUnreadable) {
+		if !errors.Is(err, errRelayIdentityMissing) && !errors.Is(err, errRelayIdentityUnreadable) {
 			return reusable, err
 		}
 		if !time.Now().Before(deadline) {

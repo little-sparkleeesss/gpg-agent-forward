@@ -114,15 +114,15 @@ func runDoctor(args []string, stdout, stderr io.Writer) error {
 		addr := fmt.Sprintf("127.0.0.1:%d", *port)
 		reusable, relayErr := relayForSocketFile(addr, *socketFile)
 		switch {
+		case errors.Is(relayErr, errRelayIdentityMissing):
+			// 有应答但没人持身份锁: 占着端口的东西不是本工具的中继, 复用它就是猜.
+			report("relay port", fmt.Errorf(
+				"something that is not a gpg-agent-forward relay is already listening on %s", addr), "")
 		case relayErr != nil:
 			// 锁在而元数据不可读, 或中继服务的是别的socket文件: 正是serve/ensure会得的报错.
 			report("relay port", relayErr, "")
 		case reusable:
 			fmt.Fprintf(stdout, "  note  a relay for this socket file is already listening on %s\n", addr)
-		case Probe(addr):
-			// 有应答但身份锁没人持: 占着端口的东西不是本工具的中继, 复用它就是猜.
-			report("relay port", fmt.Errorf(
-				"something that is not a gpg-agent-forward relay is already listening on %s", addr), "")
 		default:
 			fmt.Fprintf(stdout, "  note  %s is free for the relay\n", addr)
 		}

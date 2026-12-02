@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -262,6 +263,7 @@ func TestEnsureRelayReturnsNilStopWhenAlreadyRunning(t *testing.T) {
 func TestEnsureRelayDoesNotMistakeASquatterForTheRelay(t *testing.T) {
 	// 占用端口的外来进程不能被当成relay: 误认就不会再起relay, 远端gpg socket会被
 	// 转发给这个冒名者, 它就能替用户应答签名请求.
+	// 只监听而没有身份锁的, 就是冒名者; 先等过relay启动的窗口, 窗口过后仍持不上锁就拒绝.
 	var spawned bool
 	startHook = func(exePath string, args []string) *exec.Cmd {
 		spawned = true
@@ -276,13 +278,83 @@ func TestEnsureRelayDoesNotMistakeASquatterForTheRelay(t *testing.T) {
 	}
 	defer ln.Close()
 	port := ln.Addr().(*net.TCPAddr).Port
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
 
-	// 假`exePath`必让`Start`失败: 报错即证明它试图自己起relay, 没有轻信那个监听者.
-	if _, err := EnsureRelay(`C:\does\not\exist.exe`, "/tmp/sock", port, 0); err == nil {
-		t.Error("EnsureRelay() error = nil, want it to try starting a relay rather than trust a squatter")
+	start := time.Now()
+	_, err = EnsureRelay(`C:\does\not\exist.exe`, "/tmp/sock", port, 0)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("EnsureRelay() error = nil, want a refusal rather than trust a squatter")
 	}
-	if !spawned {
-		t.Error("EnsureRelay() did not try to start a relay; a bare listener was accepted as the relay")
+	if !strings.Contains(err.Error(), "identity lock") {
+		t.Errorf("EnsureRelay() error = %v, want it to say the listener holds no identity lock", err)
+	}
+	if !strings.Contains(err.Error(), addr) {
+		t.Errorf("EnsureRelay() error = %v, want it to name the port", err)
+	}
+	// 刚Listen还没TryLock的relay会在这个窗口里把锁拿上; 不等就把窗口判成冒名者.
+	if elapsed < relayIdentityWait/2 {
+		t.Errorf("EnsureRelay() gave up after %v, want it to wait out the relay startup window", elapsed)
+	}
+	if spawned {
+		t.Error("EnsureRelay() tried to start a relay on a port someone else is listening on")
+	}
+}
+
+func TestEnsureRelayWaitsForTheLockOfARelayThatIsStarting(t *testing.T) {
+	// 另一个调用刚Listen还没TryLock: 端口有应答而锁没人持有, 这是会自己过去的窗口.
+	// 后到的调用必须等它, 不能把这段窗口当成占着端口的外来监听者.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	addr := ln.Addr().String()
+
+	var (
+		release func()
+		lockErr error
+	)
+	locked := make(chan struct{})
+	go func() {
+		defer close(locked)
+		time.Sleep(100 * time.Millisecond)
+		var ok bool
+		release, ok = relaylock.TryLock(addr, relaylock.Info{SocketFile: "/tmp/sock"})
+		if !ok {
+			lockErr = errors.New("identity lock already held")
+		}
+	}()
+	t.Cleanup(func() {
+		<-locked
+		if lockErr != nil {
+			t.Errorf("the stand-in relay could not take the identity lock")
+		}
+		if release != nil {
+			release()
+		}
+		ln.Close()
+	})
+
+	var spawned bool
+	startHook = func(exePath string, args []string) *exec.Cmd {
+		spawned = true
+		return exec.Command(exePath, args...)
+	}
+	t.Cleanup(func() { startHook = func(p string, a []string) *exec.Cmd { return exec.Command(p, a...) } })
+
+	stop, err := EnsureRelay("unused", "/tmp/sock", port, 0)
+	if err != nil {
+		t.Fatalf("EnsureRelay() error = %v, want adoption once the lock appears", err)
+	}
+	if stop != nil {
+		t.Error("EnsureRelay() stop != nil, want nil: the relay is not this call's to stop")
+	}
+	if spawned {
+		t.Error("EnsureRelay() started a second relay instead of waiting for the one claiming the port")
+	}
+	if !relayRunning(addr) {
+		t.Error("no relay for the requested socket file is serving the port")
 	}
 }
 
@@ -711,6 +783,74 @@ func TestRunSSHEndsTheSessionWhenTheRelayOnThePortIsNotItsOwn(t *testing.T) {
 	}
 }
 
+func TestRunSSHEndsTheSessionWhenThePortAcceptsWithoutTheIdentityLock(t *testing.T) {
+	// 本会话的relay死了, 端口被一个只监听、不持身份锁的进程占着: 监听者无法验明, 而ssh
+	// 仍把远端socket喂给它. 只看"端口有没有应答"的看门狗会把它当成relay暂时不在, 整个会话
+	// 都收着请求; 会话必须结束.
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in ssh is a shell script")
+	}
+	shortenRelayWatch(t)
+
+	// 看门狗若在端口空出来的间隙尝试替换, 让那个relay像真relay一样因端口被占而退出.
+	startHook = func(exePath string, args []string) *exec.Cmd {
+		cmd := exec.Command(selfExe(), "-test.run=TestHelperProcessPortTaken")
+		cmd.Env = append(os.Environ(), "GPG_AGENT_FORWARD_PORT_TAKEN=1")
+		return cmd
+	}
+	t.Cleanup(func() { startHook = func(p string, a []string) *exec.Cmd { return exec.Command(p, a...) } })
+
+	marker := filepath.Join(t.TempDir(), "session-started")
+	fakeSSH(t, marker)
+
+	port, stopAdopted := startFakeRelayStoppable(t, relaylock.Info{SocketFile: "/tmp/sock"})
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+
+	var out, errOut bytes.Buffer
+	done := make(chan error, 1)
+	go func() {
+		done <- Run([]string{
+			"ssh",
+			"--port", fmt.Sprint(port),
+			"--socket-file", "/tmp/sock",
+			"--remote-socket", "/run/user/1000/gnupg/S.gpg-agent",
+			"dev@host",
+		}, &out, &errOut)
+	}()
+
+	// 会话跑起来说明它已收养了这个relay: 此刻端口上坐的还是本会话要的relay.
+	waitUntil(t, func() bool { _, err := os.Stat(marker); return err == nil },
+		"the ssh session never started")
+	stopAdopted()
+
+	// 本会话的relay走了, 换上一个只监听、不持身份锁的进程.
+	var bare net.Listener
+	waitUntil(t, func() bool {
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			return false
+		}
+		bare = ln
+		return true
+	}, "could not put a bare listener on the port after the relay went away")
+	defer bare.Close()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("Run(ssh) error = nil, want the session ended once its port had an unidentifiable listener")
+		}
+		if !strings.Contains(err.Error(), "identity lock") {
+			t.Errorf("Run(ssh) error = %v, want it to say the listener holds no identity lock", err)
+		}
+		if !strings.Contains(err.Error(), addr) {
+			t.Errorf("Run(ssh) error = %v, want it to name the port", err)
+		}
+	case <-time.After(sessionEndDeadline):
+		t.Fatal("Run(ssh) kept the session running with an unidentifiable listener on its port")
+	}
+}
+
 // 覆盖抢端口输给同一socket文件的relay: 预检看到端口空也不保证抢到, 赢家可能在本
 // 调用的孩子已退出后才占上; 孩子的退出不是失败, 赢家正是本调用要的relay.
 func TestEnsureRelayAdoptsARelayThatClaimsThePortLate(t *testing.T) {
@@ -940,6 +1080,46 @@ func TestRelayKeepAliveEndsTheSessionWhenTheIdentityCannotBeRead(t *testing.T) {
 		}
 	default:
 		t.Fatal("the watchdog accepted a relay whose identity cannot be read")
+	}
+}
+
+func TestRelayKeepAliveEndsTheSessionWhenThePortHasNoIdentityLock(t *testing.T) {
+	// 本会话的relay死了, 端口被一个只监听、不持身份锁的进程占着: ssh仍把远端socket喂给它.
+	// 不能把"端口有应答"当成relay暂时不在而只反复替换: 无法验明的监听者会收走整个会话的请求.
+	// 等过relay启动的窗口后必须结束会话.
+	var started [][]string
+	helperStarterRecording(t, nil, &started)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	port := ln.Addr().(*net.TCPAddr).Port
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+
+	keepAlive := newRelayKeepAlive("unused", "/tmp/sock", port, nil, io.Discard)
+	start := time.Now()
+	keepAlive.replaceRelayIfGone()
+	elapsed := time.Since(start)
+
+	select {
+	case err := <-keepAlive.fatal:
+		if !strings.Contains(err.Error(), "identity lock") {
+			t.Errorf("the fatal error = %v, want it to say the listener holds no identity lock", err)
+		}
+		if !strings.Contains(err.Error(), addr) {
+			t.Errorf("the fatal error = %v, want it to name the port", err)
+		}
+	default:
+		t.Fatal("the watchdog kept the session on a listener it could not identify")
+	}
+	// 刚Listen还没TryLock的relay会在这个窗口里把锁拿上; 不等就把窗口判成外来监听者.
+	if elapsed < relayIdentityWait/2 {
+		t.Errorf("the watchdog gave up after %v, want it to wait out the relay startup window", elapsed)
+	}
+	if len(started) != 0 {
+		t.Errorf("relay starts = %d, want none: the port is held by something that is not this tool's relay", len(started))
 	}
 }
 

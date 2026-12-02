@@ -230,9 +230,9 @@ GnuPG 按传给 `GNUPGHOME` 的路径字符串算 socket 目录的哈希，所�
 - 默认模式报自定义 homedir 的 socket 会落在真 home 里（例如远端没有可用的 `/run/user/<uid>`）：
   `gpgconf` 在这种环境里无法给出会话专属路径，改用 `--ephemeral=false` 退回共享模式
 - 端口上已经有一个为别的 socket 文件服务的中继：报错会写明是哪个文件，先结束那个进程再起
-- 会话中途报 `the relay on ... cannot be confirmed as this session's own`：端口上的中继已经不是本
-  会话的（本会话的中继死了，别的调用为别的 socket 文件占了端口），会话被主动结束，免得 gpg 静默
-  跟随错误的 agent；按报错里的两步处置（结束那个中继，或换 `--port` 重开会话）
+- 会话中途报 `the relay on ... cannot be confirmed as this session's own`：端口上的监听者已经不能
+  证明确是本会话的中继（本会话的中继死了，端口被别的调用的中继或外来进程占着），会话被主动结束，
+  免得 gpg 静默跟随错误的 agent；按报错里的两步处置（结束那个进程，或换 `--port` 重开会话）
 - 共享模式下远端路径被远端自己的 agent 占着：报错里带着停 agent 的两条命令
 
 ## 许可证

@@ -74,6 +74,8 @@ func New(cfg Config) (*Relay, error) {
 	if cfg.SocketFile == "" {
 		return nil, errors.New("relay: SocketFile is required")
 	}
+	// 必须先绑定再取锁: 取锁会写下身份元数据, 若之后Listen因端口被占而失败, 读者会看见
+	// "锁+匹配的元数据"而把那个外来监听者当成自己的relay; 先绑定则取锁时端口一定还在自己手里.
 	ln, err := net.Listen("tcp", cfg.ListenAddr)
 	if err != nil {
 		return nil, fmt.Errorf("relay: listen on %s: %w", cfg.ListenAddr, err)
