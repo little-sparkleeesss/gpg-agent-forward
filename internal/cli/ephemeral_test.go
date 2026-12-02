@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -433,5 +434,115 @@ exit 0
 	}
 	if strings.Contains(errOut.String(), "checking what is at") {
 		t.Errorf("diagnostics = %q, want no shared-socket check in the default mode", errOut.String())
+	}
+}
+
+func TestRunSSHCleansUpTheSessionHomeWhenTheRelayCannotStart(t *testing.T) {
+	// 远端环境建好之后relay起不来: 会话脚本从未接手清理, 兜底连接要删掉这次会话的
+	// 链接与socket, 否则它们会一直留在远端 (随机名不挡下一次会话, 但仍是残留).
+	requireStandInSSH(t)
+	const socket = "/run/user/1000/gnupg/d.test/S.gpg-agent"
+	const home = "/run/user/1000/gaf-test"
+
+	startHook = func(string, []string) *exec.Cmd {
+		return exec.Command("no-such-gpg-agent-forward-relay")
+	}
+	t.Cleanup(func() { startHook = func(p string, a []string) *exec.Cmd { return exec.Command(p, a...) } })
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	ln.Close()
+
+	log := filepath.Join(t.TempDir(), "invocations")
+	script := fmt.Sprintf(`echo "$*" >> %s
+case "$*" in
+  *gpgconf*)
+    printf '%%s\n' 'gpg-agent-forward-ephemeral-socket=%s'
+    printf '%%s\n' 'gpg-agent-forward-ephemeral-home=%s'
+    ;;
+esac
+exit 0
+`, shellQuoteSingle(log), socket, home)
+	t.Setenv("PATH", standInSSHPath(t, script))
+
+	var errOut bytes.Buffer
+	err = Run([]string{"ssh", "--port", fmt.Sprint(port), "--socket-file", "/tmp/sock", "host"}, io.Discard, &errOut)
+	if err == nil {
+		t.Fatal("Run(ssh) error = nil, want the relay start failure reported")
+	}
+
+	data, rerr := os.ReadFile(log)
+	if rerr != nil {
+		t.Fatalf("read the invocation log: %v", rerr)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("ssh invocations = %q, want the setup and the fallback cleanup", lines)
+	}
+	if !strings.Contains(lines[0], "gpgconf") {
+		t.Errorf("first invocation = %q, want the session-home setup", lines[0])
+	}
+	if !strings.Contains(lines[1], "cleanup") {
+		t.Errorf("second invocation = %q, want the fallback cleanup", lines[1])
+	}
+	if !strings.Contains(lines[1], octalEscapes(home)) || !strings.Contains(lines[1], octalEscapes(socket)) {
+		t.Errorf("cleanup invocation = %q, want the session home %s and socket %s (octal-escaped)", lines[1], home, socket)
+	}
+	if strings.Contains(lines[1], "-R ") {
+		t.Errorf("cleanup invocation = %q, want no forwarding: the fallback connection must not publish the socket again", lines[1])
+	}
+	if !strings.Contains(errOut.String(), "removing the session-only gpg home") {
+		t.Errorf("diagnostics = %q, want the fallback cleanup announced", errOut.String())
+	}
+}
+
+func TestRunSSHCleansUpTheSessionHomeWhenSSHCannotStart(t *testing.T) {
+	// ssh进程都没起来 (这里的替身在建好远端环境后删掉了自己): 会话脚本同样没接手,
+	// 兜底清理仍要尝试; ssh已经不在, 清理失败不影响用户看到启动错误.
+	requireStandInSSH(t)
+	const socket = "/run/user/1000/gnupg/d.test/S.gpg-agent"
+	const home = "/run/user/1000/gaf-test"
+
+	dir := t.TempDir()
+	log := filepath.Join(dir, "invocations")
+	script := fmt.Sprintf(`#!/bin/sh
+echo "$*" >> %s
+case "$*" in
+  *gpgconf*)
+    printf '%%s\n' 'gpg-agent-forward-ephemeral-socket=%s'
+    printf '%%s\n' 'gpg-agent-forward-ephemeral-home=%s'
+    /bin/mv "$0" "$0.gone"
+    ;;
+esac
+exit 0
+`, shellQuoteSingle(log), socket, home)
+	if err := os.WriteFile(filepath.Join(dir, "ssh"), []byte(script), 0o755); err != nil {
+		t.Fatalf("write the stand-in ssh: %v", err)
+	}
+	// 只有这个目录: 替身删掉自己后, 会话的ssh连可执行文件都找不到.
+	t.Setenv("PATH", dir)
+
+	port, _, _ := startAdoptedRelay(t)
+
+	var errOut bytes.Buffer
+	err := Run([]string{"ssh", "--port", fmt.Sprint(port), "--socket-file", "/tmp/sock", "host"}, io.Discard, &errOut)
+	if err == nil {
+		t.Fatal("Run(ssh) error = nil, want the failed ssh start reported")
+	}
+	if !strings.Contains(errOut.String(), "removing the session-only gpg home") {
+		t.Errorf("diagnostics = %q, want the fallback cleanup attempted", errOut.String())
+	}
+
+	// 清理连接也起不来 (ssh已经删掉), 所以日志里只有建环境那一次.
+	data, rerr := os.ReadFile(log)
+	if rerr != nil {
+		t.Fatalf("read the invocation log: %v", rerr)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 1 || !strings.Contains(lines[0], "gpgconf") {
+		t.Errorf("ssh invocations = %q, want only the session-home setup", lines)
 	}
 }

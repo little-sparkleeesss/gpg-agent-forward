@@ -201,19 +201,26 @@ func unsupportedEphemeralOption(letters map[byte]bool) string {
 }
 
 // prepareEphemeralSession: 默认模式: 先在本地定下包装方式, 再在远端建会话环境.
-func prepareEphemeralSession(sshArgs []string, skipRemoteCheck bool, stderr io.Writer) ([]string, string, error) {
+// 返回包装后的ssh参数、远端socket, 以及会话脚本接手前的兜底清理: 会话进程没起来时由
+// 调用方调用, 它删掉这次会话的链接与socket; 会话跑起来后的清理归远端脚本自己.
+func prepareEphemeralSession(sshArgs []string, skipRemoteCheck bool, stderr io.Writer) ([]string, string, func(), error) {
 	if skipRemoteCheck {
-		return nil, "", errors.New("--skip-remote-check applies only to the shared socket; " + sharedSocketHint)
+		return nil, "", nil, errors.New("--skip-remote-check applies only to the shared socket; " + sharedSocketHint)
 	}
 	stdinInfo, _ := os.Stdin.Stat()
 	plan, err := planEphemeralSession(sshArgs, stdinInfo != nil && stdinInfo.Mode()&os.ModeCharDevice != 0)
 	if err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
 	fmt.Fprintf(stderr, "gpg-agent-forward: preparing a session-only gpg home on the remote host (ssh may prompt; this gives up after %s)\n", sshQueryTimeout)
 	socket, home, err := discoverEphemeralSocket(sshArgs, runSSHCommand)
 	if err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
-	return plan.wrap(home, socket), socket, nil
+	cleanup := func() {
+		// 会话没起来, 用户会看到一条与远端有关的诊断; ssh可能还要再问一次口令.
+		fmt.Fprintf(stderr, "gpg-agent-forward: removing the session-only gpg home on the remote host (ssh may prompt)\n")
+		cleanupEphemeralSocket(sshArgs, socket, home, runSSHCommand)
+	}
+	return plan.wrap(home, socket), socket, cleanup, nil
 }

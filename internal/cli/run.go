@@ -182,16 +182,27 @@ func runSSH(args []string, stdout, stderr io.Writer) error {
 
 	// 默认每个会话在远端有自己的GNUPGHOME与agent socket: 新会话不碰旧会话的socket,
 	// 也就不需要判断旧会话是不是失联, 更不会静默接管它.
-	var remoteSocketPath string
-	var err error
+	var (
+		remoteSocketPath string
+		// 远端会话环境已建好、会话脚本还没接手时的兜底清理 (见下面的defer).
+		remoteCleanup func()
+		err           error
+	)
 	if *ephemeral && *remoteSocket == "" {
-		sshArgs, remoteSocketPath, err = prepareEphemeralSession(sshArgs, *skipRemoteCheck, stderr)
+		sshArgs, remoteSocketPath, remoteCleanup, err = prepareEphemeralSession(sshArgs, *skipRemoteCheck, stderr)
 	} else {
 		remoteSocketPath, err = prepareSharedSocket(sshArgs, *remoteSocket, *skipRemoteCheck, stderr)
 	}
 	if err != nil {
 		return err
 	}
+	// 会话脚本自己会删远端的链接与socket; 它没能跑起来 (relay起不来或ssh进程都起不来) 时
+	// 由这里兜底, 否则链接会留到下一次会话 - 随机名不挡下一次, 但仍是残留.
+	defer func() {
+		if remoteCleanup != nil {
+			remoteCleanup()
+		}
+	}()
 
 	// 从这里起的诊断 (下面这行, ssh的stderr, watchdog) 都走同一把锁,
 	// 调用方传入的writer不必自己保证并发安全.
@@ -222,7 +233,12 @@ func runSSH(args []string, stdout, stderr io.Writer) error {
 	signals := forwardSignals()
 	defer signals.stop()
 	// 看门狗发现端口上的relay已不属于本会话时, 从这里结束会话.
-	sessionErr := runSessionSSH(cmd, signals, keepAlive.fatal)
+	started, sessionErr := runSessionSSH(cmd, signals, keepAlive.fatal)
+	if started {
+		// ssh进程已经起来, 远端清理交给会话脚本: 它正常退出或收到HUP时删.
+		// 连接就没建立起来的会话会留下随机名的链接, 不挡下一次会话, 也正因如此不在会话后另开连接.
+		remoteCleanup = nil
+	}
 
 	// 会话结束, 为它动作的这两样随之收摊, 而不是留给deferred调用.
 	// watchdog会为没人要的会话补起relay, 之后只有deferred shutdown能再杀掉它.
@@ -267,11 +283,13 @@ func prepareSharedSocket(sshArgs []string, remoteSocket string, skipRemoteCheck 
 }
 
 // 跑会话的ssh命令, 把进程交给信号转发, 返回会话结果; `fatal`上到达的原因结束会话.
+// 第一个返回值报告ssh进程是否真的起来了: 没起来时远端的会话脚本从未接手, 调用方还要
+// 清掉为它准备的远端环境.
 // 分启动和等待两步而不是`cmd.Run`: 进程一存在就交给转发者, 否则读`Process`是读`Start`
 // 正写的东西 (数据竞争), 还可能丢掉窗口里的信号.
-func runSessionSSH(cmd *exec.Cmd, signals signalForwarder, fatal <-chan error) error {
+func runSessionSSH(cmd *exec.Cmd, signals signalForwarder, fatal <-chan error) (bool, error) {
 	if err := cmd.Start(); err != nil {
-		return err
+		return false, err
 	}
 	signals.attach(cmd.Process)
 
@@ -281,19 +299,19 @@ func runSessionSSH(cmd *exec.Cmd, signals signalForwarder, fatal <-chan error) e
 
 	select {
 	case err := <-done:
-		return sessionResult(err)
+		return true, sessionResult(err)
 	case ferr := <-fatal:
 		select {
 		case err := <-done:
 			// 会话自己已经结束: 它就是本次会话的结果.
-			return sessionResult(err)
+			return true, sessionResult(err)
 		default:
 		}
 		// ssh活着, 远端socket就还指着端口上那个relay; 杀了它, 转发才真的停.
 		// 被杀的退出状态不是会话的结果, 结束会话的原因才是.
 		_ = cmd.Process.Kill()
 		<-done
-		return ferr
+		return true, ferr
 	}
 }
 
